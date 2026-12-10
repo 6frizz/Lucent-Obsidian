@@ -3,10 +3,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      installer_run:
+        description: Only test the installer that this run built
 permissions:
   contents: read
+  actions: read
 jobs:
   windows:
+    if: ${{ !inputs.installer_run }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +35,7 @@ jobs:
   # A clean Windows with the real Lucent installed, then the installer run the way Lucent's updater runs it.
   upgrade:
     needs: windows
+    if: ${{ !cancelled() && (needs.windows.result == 'success' || inputs.installer_run) }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -38,7 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: installer, path: setup }
+        with:
+          name: installer
+          path: setup
+          run-id: ${{ inputs.installer_run || github.run_id }}
+          github-token: ${{ github.token }}
       - shell: powershell
         run: ./scripts/test-upgrade.ps1 -From ${{ matrix.from }} -SetupDir setup
       - uses: actions/upload-artifact@v4

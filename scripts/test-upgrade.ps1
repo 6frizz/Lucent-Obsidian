@@ -44,17 +44,16 @@ if ($From -ne "none") {
     Check "Lucent 2.1.6 makes its database" (Wait-For 60 { Test-Path "$env:APPDATA\lucent\lucent.db" })
     Start-Sleep 25
     # A finished setup and a look of its own, as a real user has.
-    cmd /c "taskkill /IM lucent.exe >nul 2>&1"
+    # Forced: on a first start its setup window is open and ignores a polite request.
+    cmd /c "taskkill /F /IM lucent.exe >nul 2>&1"
     Check "Lucent 2.1.6 closes" (Wait-For 20 { @(Get-Process lucent -ErrorAction SilentlyContinue).Count -eq 0 })
     @"
 import json, os, sqlite3
 c = sqlite3.connect(os.environ['APPDATA'] + '/lucent/lucent.db')
-table = next(r[0] for r in c.execute("select name from sqlite_master where type='table' and name like 'kv%'"))
-key, value = [r[1] for r in c.execute('pragma table_info(%s)' % table)][:2]
-row = c.execute('select %s from %s where %s=?' % (value, table, key), ('settings',)).fetchone()
+row = c.execute("select value from kv where key='settings'").fetchone()
 s = json.loads(row[0]) if row else {'schema': 8}
 s.update(hasCompletedSetup=True, theme='cobalt', language='en', trayPinned=['explorer'], disabledModules=[])
-c.execute('insert or replace into %s(%s,%s) values(?,?)' % (table, key, value), ('settings', json.dumps(s)))
+c.execute("insert or replace into kv(key, value, updated_at) values('settings', ?, 0)", (json.dumps(s),))
 c.commit()
 "@ | Set-Content seed.py -Encoding ascii
     python seed.py
