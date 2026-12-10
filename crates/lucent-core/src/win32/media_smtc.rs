@@ -5,8 +5,8 @@
 //! and executes transport commands sent over a channel.
 //!
 //! Session choice: Windows' "current" session is frequently a background browser tab, so Liner
-//! (tryliner.fun) wins whenever it has a session (playing first, then paused) before any other
-//! player is considered (see `session_rank`).
+//! (tryliner.fun) wins over it when both play, or when neither does. A paused Liner never hides a
+//! player that is playing (see `session_rank`).
 //!
 //! Liner is Electron/Chromium, which needs three kinds of resilience (see `win32/liner.rs`):
 //! * metadata goes transiently empty during crossfades -> fall back to the player's window title,
@@ -136,12 +136,12 @@ pub fn send(command: MediaCommand) -> Result<(), String> {
 // Pure decision logic (unit tested)
 // ---------------------------------------------------------------------------------------------
 
-/// Lower is better. Liner playing, Liner paused, then every other player.
+/// Lower is better. What plays comes before what is paused; Liner first within each.
 pub fn session_rank(aumid: &str, status: Status) -> u8 {
     match (liner::is_liner_aumid(aumid), status) {
         (true, Status::Playing) => 0,
-        (true, Status::Paused) => 1,
-        (false, Status::Playing) => 2,
+        (false, Status::Playing) => 1,
+        (true, Status::Paused) => 2,
         (false, Status::Paused) => 3,
         (true, _) => 4,
         (false, _) => 5,
@@ -674,9 +674,11 @@ mod tests {
     }
 
     #[test]
-    fn paused_liner_beats_other_playing_players() {
-        let sessions = [cand("MSEdge", Status::Playing, true), cand("com.liner.desktop", Status::Paused, false)];
+    fn paused_liner_yields_to_a_playing_player() {
+        let sessions = [cand("com.liner.desktop", Status::Paused, true), cand("soundcloud-desktop.exe", Status::Playing, false)];
         assert_eq!(pick_session(&sessions), Some(1));
+        let both_paused = [cand("soundcloud-desktop.exe", Status::Paused, true), cand("com.liner.desktop", Status::Paused, false)];
+        assert_eq!(pick_session(&both_paused), Some(1));
     }
 
     #[test]
@@ -713,11 +715,11 @@ mod tests {
     }
 
     #[test]
-    fn rank_order_is_liner_playing_liner_paused_then_others() {
+    fn rank_order_is_playing_then_paused_liner_first() {
         let ranks = [
             session_rank("Liner.exe", Status::Playing),
-            session_rank("Liner.exe", Status::Paused),
             session_rank("Spotify.exe", Status::Playing),
+            session_rank("Liner.exe", Status::Paused),
             session_rank("Spotify.exe", Status::Paused),
             session_rank("Liner.exe", Status::Changing),
             session_rank("Spotify.exe", Status::Closed),
