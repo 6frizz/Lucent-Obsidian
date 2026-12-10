@@ -3612,11 +3612,12 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
 
 /// « Lancer au démarrage de la session »: HKCU Run value, set to this exe or removed.
 fn set_autostart(on: bool) {
-    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW};
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW};
     use windows::core::w;
     let mut key = HKEY::default();
     unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), None, KEY_SET_VALUE, &mut key).is_err() {
+        // Opens it, or makes it: an account where no program ever asked to start has no Run key.
+        if RegCreateKeyW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), &mut key).is_err() {
             return;
         }
         if on {

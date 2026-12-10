@@ -133,7 +133,7 @@ export const fa: Dictionary = {
   "setup.back": "بازگشت",
   "setup.next": "بعدی",
   "setup.finish": "شروع کنید",
-  "setup.lang.title": "به Lucent خوش آمدید",
+  "setup.lang.title": "به Lucent Obsidian خوش آمدید",
   "setup.lang.subtitle": "زبان دلخواه خود را انتخاب کنید",
   "setup.lang.note": "داک به محض انتخاب شما تغییر می‌کند.",
   "setup.style.title": "رنگ خود را انتخاب کنید",

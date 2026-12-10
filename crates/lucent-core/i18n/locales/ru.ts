@@ -133,7 +133,7 @@ export const ru: Dictionary = {
   "setup.back": "Назад",
   "setup.next": "Далее",
   "setup.finish": "Начать",
-  "setup.lang.title": "Добро пожаловать в Lucent",
+  "setup.lang.title": "Добро пожаловать в Lucent Obsidian",
   "setup.lang.subtitle": "Выберите язык",
   "setup.lang.note": "Док переключится сразу после выбора.",
   "setup.style.title": "Выберите цвет",

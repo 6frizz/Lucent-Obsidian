@@ -133,7 +133,7 @@ export const ja: Dictionary = {
   "setup.back": "戻る",
   "setup.next": "次へ",
   "setup.finish": "はじめる",
-  "setup.lang.title": "Lucent へようこそ",
+  "setup.lang.title": "Lucent Obsidian へようこそ",
   "setup.lang.subtitle": "言語を選んでください",
   "setup.lang.note": "選ぶとすぐにドックが切り替わります。",
   "setup.style.title": "色を選ぶ",

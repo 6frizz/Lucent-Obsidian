@@ -1061,7 +1061,7 @@ fn build() -> Table {
     b.row(Label::None, None, Ctl::Custom(Custom::Update));
     b.sec(Native(Text::DiagTitle), Some("report.snapshotHint"));
     b.row(Label::None, None, Ctl::Custom(Custom::Diagnostics));
-    b.sec(Raw("Lucent"), None);
+    b.sec(Raw("Lucent Obsidian"), None);
     b.row(K("report.title"), Some("report.rowHint"), Ctl::Actions(&[(K("report.open"), Cmd::Url(ISSUES_URL))]));
     b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
     // The server holds every wallpaper seen in the Lucent video.

@@ -133,7 +133,7 @@ export const zh: Dictionary = {
   "setup.back": "上一步",
   "setup.next": "下一步",
   "setup.finish": "开始使用",
-  "setup.lang.title": "欢迎使用 Lucent",
+  "setup.lang.title": "欢迎使用 Lucent Obsidian",
   "setup.lang.subtitle": "选择你的语言",
   "setup.lang.note": "选择后程序坞会立即切换。",
   "setup.style.title": "选择你的颜色",

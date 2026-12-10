@@ -133,7 +133,7 @@ export const ko: Dictionary = {
   "setup.back": "뒤로",
   "setup.next": "다음",
   "setup.finish": "시작하기",
-  "setup.lang.title": "Lucent에 오신 것을 환영합니다",
+  "setup.lang.title": "Lucent Obsidian에 오신 것을 환영합니다",
   "setup.lang.subtitle": "언어를 선택하세요",
   "setup.lang.note": "선택하면 Dock이 바로 바뀝니다.",
   "setup.style.title": "색상 고르기",

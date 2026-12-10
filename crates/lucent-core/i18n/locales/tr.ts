@@ -133,7 +133,7 @@ export const tr: Dictionary = {
   "setup.back": "Geri",
   "setup.next": "İleri",
   "setup.finish": "Başlayalım",
-  "setup.lang.title": "Lucent'a hoş geldiniz",
+  "setup.lang.title": "Lucent Obsidian'a hoş geldiniz",
   "setup.lang.subtitle": "Dilinizi seçin",
   "setup.lang.note": "Dock, seçtiğiniz anda değişir.",
   "setup.style.title": "Renginizi Seçin",

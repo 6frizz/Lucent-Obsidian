@@ -133,7 +133,7 @@ export const nl: Dictionary = {
   "setup.back": "Terug",
   "setup.next": "Volgende",
   "setup.finish": "Aan de slag",
-  "setup.lang.title": "Welkom bij Lucent",
+  "setup.lang.title": "Welkom bij Lucent Obsidian",
   "setup.lang.subtitle": "Kies je voorkeurstaal",
   "setup.lang.note": "Het dock schakelt om zodra je kiest.",
   "setup.style.title": "Kies je kleur",

@@ -133,7 +133,7 @@ export const ar: Dictionary = {
   "setup.back": "رجوع",
   "setup.next": "التالي",
   "setup.finish": "لنبدأ",
-  "setup.lang.title": "مرحبًا بك في Lucent",
+  "setup.lang.title": "مرحبًا بك في Lucent Obsidian",
   "setup.lang.subtitle": "اختر لغتك",
   "setup.lang.note": "يتغير الشريط فور اختيارك.",
   "setup.style.title": "اختر لونك",

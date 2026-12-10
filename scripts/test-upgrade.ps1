@@ -43,6 +43,24 @@ if ($From -ne "none") {
     Start-Process $old
     Check "Lucent 2.1.6 makes its database" (Wait-For 60 { Test-Path "$env:APPDATA\lucent\lucent.db" })
     Start-Sleep 25
+    # A finished setup and a look of its own, as a real user has.
+    taskkill /IM lucent.exe 2>$null | Out-Null
+    Check "Lucent 2.1.6 closes" (Wait-For 20 { @(Get-Process lucent -ErrorAction SilentlyContinue).Count -eq 0 })
+    @"
+import json, os, sqlite3
+c = sqlite3.connect(os.environ['APPDATA'] + '/lucent/lucent.db')
+table = next(r[0] for r in c.execute("select name from sqlite_master where type='table' and name like 'kv%'"))
+key, value = [r[1] for r in c.execute('pragma table_info(%s)' % table)][:2]
+row = c.execute('select %s from %s where %s=?' % (value, table, key), ('settings',)).fetchone()
+s = json.loads(row[0]) if row else {'schema': 8}
+s.update(hasCompletedSetup=True, theme='cobalt', language='en', trayPinned=['explorer'], disabledModules=[])
+c.execute('insert or replace into %s(%s,%s) values(?,?)' % (table, key, value), ('settings', json.dumps(s)))
+c.commit()
+"@ | Set-Content seed.py -Encoding ascii
+    python seed.py
+    Check "settings were seeded" ($LASTEXITCODE -eq 0)
+    Start-Process $old
+    Start-Sleep 20
     Save-Screen "1-lucent"
     Get-Process lucent -ErrorAction SilentlyContinue | Format-Table Id, Path | Out-String | Write-Host
     Set-Content "$env:APPDATA\lucent\marker.txt" "kept"
@@ -76,6 +94,8 @@ if ($From -ne "none") {
     Check "the old exe is gone" (-not (Test-Path $old))
     Check "the old entry is gone" (-not (Test-Path "HKCU:\$uninstall\Lucent"))
     Check "the old data stays" (Test-Path "$env:APPDATA\lucent\lucent.db")
+    $look = python -c "import os,sqlite3;c=sqlite3.connect(os.environ['APPDATA']+'/lucent-obsidian/lucent.db');print('\n'.join(str(r) for r in c.execute('select * from kv')))"
+    Check "the theme and the finished setup carried over" (($look -match '"theme": ?"cobalt"') -and ($look -match '"hasCompletedSetup": ?true'))
     Check "the data was copied" ((Get-Content "$env:APPDATA\lucent-obsidian\marker.txt" -ErrorAction SilentlyContinue) -eq "kept")
 }
 if ($From -eq "nsis") {

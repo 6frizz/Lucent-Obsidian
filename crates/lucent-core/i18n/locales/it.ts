@@ -133,7 +133,7 @@ export const it: Dictionary = {
   "setup.back": "Indietro",
   "setup.next": "Avanti",
   "setup.finish": "Inizia",
-  "setup.lang.title": "Ti diamo il benvenuto in Lucent",
+  "setup.lang.title": "Ti diamo il benvenuto in Lucent Obsidian",
   "setup.lang.subtitle": "Scegli la tua lingua",
   "setup.lang.note": "Il dock cambia appena scegli.",
   "setup.style.title": "Scegli il tuo colore",
