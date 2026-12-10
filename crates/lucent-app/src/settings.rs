@@ -700,7 +700,7 @@ fn build() -> Table {
     )
     .show = |s| s.auto_hide_dock || s.desktop_only;
     b.row(K("settings.desktopOnly"), Some("settings.desktopOnlyHint"), toggle!(desktop_only));
-    b.row(K("settings.dwellReveal"), None, toggle!(fullscreen_dwell_reveal)).show = |s| s.hide_on_fullscreen;
+    b.row(K("settings.dwellReveal"), None, toggle!(fullscreen_dwell_reveal)).show = |s| s.hide_on_fullscreen && !(s.keep_other_screens && s.dock_all_monitors);
     b.row(
         K("settings.windowOverlap"),
         Some("settings.windowOverlapHint"),
@@ -727,6 +727,7 @@ fn build() -> Table {
     b.row(K("settings.allMonitors"), Some("settings.allMonitorsHint"), toggle!(dock_all_monitors));
     b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
     b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
+    b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
     b.row(K("settings.macosWindowAnimation"), Some("settings.macosWindowAnimationHint"), toggle!(macos_window_animation));
     b.row(
         K("settings.windowAnimationStyle"),
@@ -829,6 +830,7 @@ fn build() -> Table {
             dot: Some(|v| theme::theme(v, "#0A84FF").surface),
         },
     );
+    b.row(K("settings.font"), None, seg(&lucent_render::FONTS, |s| s.font.clone(), |s, v| s.font = v.into(), |_, v| v.into()));
     b.row(K("settings.frost"), Some("settings.frostHint"), Ctl::Slider { get: |s| s.glass_frost_level, set: |s, v| s.glass_frost_level = v, min: 0.0, max: 1.0, step: 0.05, fmt: pct });
     b.row(K("settings.dockRadius"), Some("settings.dockRadiusHint"), Ctl::Slider { get: |s| s.dock_radius, set: |s, v| s.dock_radius = v, min: 8.0, max: 34.0, step: 1.0, fmt: px });
     // Same ranges as SettingsModal's dials and the core's load-time clamps (8..34 px, 50..200 %).
@@ -883,6 +885,7 @@ fn build() -> Table {
     b.row(Label::None, None, Ctl::Custom(Custom::Screens));
     b.row(Label::None, None, Ctl::Actions(&[(K("menu.addWidgets"), Cmd::Picker)]));
     b.sec(K("settings.dock"), None);
+    b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(
         K("settings.appsMax"),
@@ -2577,8 +2580,8 @@ mod tests {
                 Ctl::Seg { values, name, dot, .. } => {
                     for v in values {
                         let n = name(Lang::En, v);
-                        // Numbers and swatches may show as they are; words must come from the dictionaries.
-                        let plain = v.chars().all(|ch| ch.is_ascii_digit()) || dot.is_some() && n.is_empty();
+                        // Numbers, swatches and font names may show as they are; words must come from the dictionaries.
+                        let plain = lucent_render::FONTS.contains(v) || v.chars().all(|ch| ch.is_ascii_digit()) || dot.is_some() && n.is_empty();
                         assert!(plain || (n != *v && !n.is_empty()), "choice {v} has no text ({n})");
                     }
                 }

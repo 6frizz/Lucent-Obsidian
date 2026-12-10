@@ -17,6 +17,8 @@ pub enum Action {
     Quit,
     /// « Retirer <widget> » (Lucent's widget menu): the widget melts out of the bar.
     RemoveWidget,
+    /// « Verrouiller les widgets » / « Déverrouiller »: no dragging, resizing or removing.
+    LockWidgets,
     /// Start button: pick a picture or GIF for it, or go back to the Lucent mark.
     StartPicture,
     StartPictureReset,
@@ -102,6 +104,7 @@ impl Action {
             Action::Settings => "settings",
             Action::Quit => "power",
             Action::RemoveWidget => "trash-2",
+            Action::LockWidgets => "lock",
             Action::StartPicture => "image-plus",
             Action::StartPictureReset => "image",
             Action::FramePicture => "image-plus",
@@ -160,7 +163,7 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
 
 /// On a widget (Lucent's « Retirer Cadre image » menu): remove it, then the bar's own entries.
 /// `frame`: an Image widget (Some), with a picture file it can float (true).
-pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>) -> Vec<Entry> {
+pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>, locked: bool) -> Vec<Entry> {
     let mut e = Vec::new();
     if let Some(has_file) = frame {
         e.push(entry(Action::FramePicture, i18n::ui(lang, "menu.framePicture"), '\u{EB9F}', true, false));
@@ -168,7 +171,10 @@ pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>) -> Ve
             e.push(entry(Action::FloatPicture, i18n::ui(lang, "menu.floatPicture"), '\u{E8A7}', true, false));
         }
     }
-    e.push(entry(Action::RemoveWidget, name, '\u{E74D}', true, frame.is_some()));
+    if !locked {
+        e.push(entry(Action::RemoveWidget, name, '\u{E74D}', true, frame.is_some()));
+    }
+    e.push(entry(Action::LockWidgets, i18n::ui(lang, if locked { "settings.unlockWidgets" } else { "settings.lockWidgets" }), '\u{E72E}', true, false));
     let mut rest = dock_entries(lang);
     rest[0].separator_before = true;
     e.extend(rest);

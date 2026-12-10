@@ -2075,7 +2075,8 @@ impl Dock {
             return;
         }
         // A widget pressed and dragged away from the bar (not a slider it captured): it is pulled off.
-        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = &self.press {
+        let locked = self.settings.lock_widgets;
+        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = self.press.as_ref().filter(|_| !locked) {
             let dy = if self.top() { p.1 - at.1 } else { at.1 - p.1 };
             if self.widgets.input.active.is_none() && dy > 12.0 && dy > (p.0 - at.0).abs() && !self.settings.side() {
                 self.pull = Some(Pull { k: *k, at: *at, out: false });
@@ -2115,7 +2116,7 @@ impl Dock {
             }
         }
         // A widget dragged sideways (not a slider it captured): it moves along the strip.
-        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = &self.press {
+        if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = self.press.as_ref().filter(|_| !locked) {
             if self.widgets.input.active.is_none() && drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
                 let k = *k;
                 let slot = self.pos.get(&Key::Widget(k)).copied().unwrap_or(rel);
@@ -2221,6 +2222,9 @@ impl Dock {
             if near(self.rect_of(&Key::Start, node.w)) {
                 return Some(Resize { tiles: self.settings.start_button_width as f32, x: p.0, frame: None, widget: None, bar: None });
             }
+        }
+        if self.settings.lock_widgets {
+            return None;
         }
         let (k, it) = self.widgets.items.iter().enumerate().find(|(k, it)| {
             (widgets::FREE_WIDTH.contains(&it.widget.as_str()) || it.span != Span::Auto) && self.widgets.tiles.get(*k).is_some_and(|r| near(*r))
@@ -2513,7 +2517,7 @@ impl Dock {
             (None, Some(Key::Widget(k))) => {
                 let name = self.widgets.items.get(*k).map_or("", |it| crate::picker::widget_name(self.lang, &it.widget));
                 let frame = self.widgets.items.get(*k).filter(|it| it.widget == "media-frame").map(|it| widgets::frame_file(&self.widgets.data, &it.instance).is_some());
-                (Target::Widget(*k), menu::widget_entries(self.lang, menu::intern(i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)])), frame))
+                (Target::Widget(*k), menu::widget_entries(self.lang, menu::intern(i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)])), frame, self.settings.lock_widgets))
             }
             (None, Some(Key::Start)) => (Target::Start, menu::start_entries(self.lang, self.settings.start_button_image_path.is_some())),
             _ => (Target::Dock, menu::dock_entries(self.lang)),
@@ -2679,6 +2683,10 @@ impl Dock {
                     return None;
                 }
                 self.settings.position = edge.into();
+                Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))))
+            }
+            (Action::LockWidgets, _) => {
+                self.settings.lock_widgets ^= true;
                 Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))))
             }
             (Action::TaskManager, _) => {
@@ -2893,6 +2901,23 @@ mod tests {
         d.media = Some(Media { w: 100, h: 100, frames: Vec::new() });
         d.settings.start_button_fit = "contain".into();
         assert_eq!(h(&d), tile);
+    }
+
+    #[test]
+    fn locked_widgets_stay_where_they_are() {
+        for locked in [false, true] {
+            for to in [(60.0, 0.0), (0.0, -60.0)] {
+                let mut d = dock(Lang::En);
+                d.settings.lock_widgets = locked;
+                let p = d.target_pill();
+                let at = (p[0] + p[2] / 2.0, p[1] + p[3] / 2.0);
+                d.press = Some(Press { key: Some(Key::Widget(0)), at, button: Button::Left });
+                d.pointer_move((at.0 + to.0, at.1 + to.1));
+                assert_eq!(d.wdrag.is_some() || d.pull.is_some(), !locked, "{to:?}");
+            }
+            let menu = menu::widget_entries(Lang::En, "Remove Clock", None, locked);
+            assert_eq!(menu.iter().any(|e| e.action == Action::RemoveWidget), !locked);
+        }
     }
 
     #[test]

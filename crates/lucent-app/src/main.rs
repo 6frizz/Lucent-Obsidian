@@ -1040,7 +1040,10 @@ impl App {
     fn sync_demand(&mut self) {
         let mut needs: Vec<Need> = self.bars.iter().filter(|b| b.visible()).flat_map(|b| b.dock.widgets.needs()).collect();
         if self.gaming.is_some() {
-            needs.clear();
+            // Bars kept on the other screens stay live.
+            if !self.settings.keep_other_screens {
+                needs.clear();
+            }
         } else {
             self.extra_needs(&mut needs);
         }
@@ -1857,7 +1860,9 @@ impl App {
     fn sync_watch(&self) {
         let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)) }).collect();
         let s = &self.settings;
-        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: s.fullscreen_dwell_reveal };
+        // Kept on the other screens, the covered one's bar is still a rest at the edge away.
+        let keep_others = s.keep_other_screens && s.dock_all_monitors;
+        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: s.fullscreen_dwell_reveal || keep_others, keep_others };
         self.watch.set_docks(docks, rules);
     }
 
@@ -2389,8 +2394,9 @@ impl App {
         self.host.set_settings(new.clone());
 
         let lang = Lang::parse(&new.language);
-        if lang != self.lang {
+        if lang != self.lang || new.font != old.font {
             self.lang = lang;
+            lucent_render::set_font(&new.font);
             for bar in &mut self.bars {
                 bar.renderer.set_locale(lang.code());
             }
@@ -2403,6 +2409,12 @@ impl App {
                 p.set_locale(lang);
             }
             if let Some(w) = &mut self.wizard {
+                w.panel.set_locale(lang);
+            }
+            for p in &mut self.pinned {
+                p.panel.set_locale(lang);
+            }
+            if let Some(w) = &mut self.switcher {
                 w.panel.set_locale(lang);
             }
         }
@@ -2486,7 +2498,7 @@ impl App {
                 }
             }
             // With a bar per screen, a screen's own edge may have moved: the watcher always hears it.
-            if new.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.game_mode, new.desktop_only, &new.position, new.fullscreen_dwell_reveal) != (old.auto_hide_dock, old.hide_on_fullscreen, old.game_mode, old.desktop_only, &old.position, old.fullscreen_dwell_reveal) {
+            if new.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.game_mode, new.keep_other_screens, new.desktop_only, &new.position, new.fullscreen_dwell_reveal) != (old.auto_hide_dock, old.hide_on_fullscreen, old.game_mode, old.keep_other_screens, old.desktop_only, &old.position, old.fullscreen_dwell_reveal) {
                 // A dock slid away while auto-hide goes off comes back now (desktop-only: the watcher decides).
                 if !new.auto_hide_dock && !new.desktop_only {
                     for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
@@ -3694,6 +3706,7 @@ fn main() {
     let lang = Lang::parse(options.lang.as_deref().unwrap_or(&settings.language));
     let options = Options { setup_wizard: options.setup_wizard || !settings.has_completed_setup, ..options };
     settings.language = lang.code().into();
+    lucent_render::set_font(&settings.font);
     let probe = Dock::new(settings.clone(), lang);
     let media = settings.start_button_image_path.as_deref().and_then(start_media);
     // Live glass needs Windows 10 2004+ (WDA_EXCLUDEFROMCAPTURE); older builds keep the frosted fallback.

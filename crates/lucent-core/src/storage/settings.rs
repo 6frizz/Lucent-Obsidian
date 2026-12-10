@@ -201,6 +201,12 @@ pub struct Settings {
     /// « Seulement sur le bureau » (Lucent 2.1.5 key): the dock shows only while the desktop (or Lucent itself) is in
     /// front, hidden over every app window; the docked edge still reveals it. Off by default.
     pub desktop_only: bool,
+    /// A fullscreen app or a game hides only the bar of its own screen, for as long as it covers it.
+    pub keep_other_screens: bool,
+    /// Widgets on the bar cannot be dragged, resized, pulled off or removed.
+    pub lock_widgets: bool,
+    /// Family name of the interface font (`lucent_render::FONTS`).
+    pub font: String,
     /// While a fullscreen app has the dock hidden, a cursor resting still at the docked edge (no
     /// button held) for 650 ms peeks the dock. Off by default: aim flicks must never reveal it.
     pub fullscreen_dwell_reveal: bool,
@@ -340,6 +346,9 @@ impl Default for Settings {
             taskbar_mode: "completely_hidden".into(),
             hide_on_fullscreen: true,
             desktop_only: false,
+            keep_other_screens: false,
+            lock_widgets: false,
+            font: "Inter".into(),
             fullscreen_dwell_reveal: false,
             auto_hide_dock: true,
             dock_all_monitors: true,
