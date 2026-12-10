@@ -52,7 +52,7 @@ import json, os, sqlite3
 c = sqlite3.connect(os.environ['APPDATA'] + '/lucent/lucent.db')
 row = c.execute("select value from kv where key='settings'").fetchone()
 s = json.loads(row[0]) if row else {'schema': 8}
-s.update(hasCompletedSetup=True, theme='cobalt', language='en', trayPinned=['explorer'], disabledModules=[])
+s.update(hasCompletedSetup=True, theme='cobalt', language='en', autoHideDock=False, trayPinned=['explorer'], disabledModules=[])
 c.execute("insert or replace into kv(key, value, updated_at) values('settings', ?, 0)", (json.dumps(s),))
 c.commit()
 "@ | Set-Content seed.py -Encoding ascii
