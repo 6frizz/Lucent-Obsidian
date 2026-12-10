@@ -1,0 +1,41 @@
+[package]
+name = "lucent-app"
+description = "Native Lucent dock (no WebView)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "lucent-obsidian"
+path = "src/main.rs"
+
+[build-dependencies]
+# Icon, manifest and version info (resources/lucent-obsidian.rc) through the Windows SDK's rc.exe.
+embed-resource = "3.0.12"
+
+[dependencies]
+lucent-core = { path = "../lucent-core" }
+lucent-render = { path = "../lucent-render" }
+winit = "0.30"
+windows.workspace = true
+serde_json.workspace = true
+pollster = "1"
+parking_lot.workspace = true
+# App icons (PNG from lucent-core's icon cache) and the custom Start button picture (PNG / JPG / GIF / WebP).
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
+serde.workspace = true
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+# The HTTPS providers' poller (lucent-core `api_poller::run`) on one current-thread runtime.
+tokio = { version = "1.54.1", features = ["rt", "time"] }
+# Album art arrives as a data URL (already a lucent-core dependency).
+base64 = "0.23.1"
+# Provider glyphs: the SVG artwork of ui.tsx BrandGlyph, rasterized per mip level (no text, no fonts needed).
+resvg = { version = "0.50.0", default-features = false }
+# Update signatures: the Tauri updater's minisign format, same key (pure Rust, no dependencies). Here rather than in
+# lucent-core so src-tauri's lock file stays as it is.
+minisign-verify = "0.3.0"
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
+accesskit = "0.25.2"

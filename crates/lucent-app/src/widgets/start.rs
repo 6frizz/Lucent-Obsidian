@@ -1,0 +1,1448 @@
+//! Start menu (SystemMenu.tsx), drawn natively over the Start button. Top to bottom: a search pill, a 6 x 3 grid
+//! (the dock pins, or the search results) or the A to Z « All apps » list, then the
+//! Tauri menu's option rows (glassy switches) and its footer band: account, Lucent settings, power (Restart / Shut down
+//! ask once more).
+//!
+//! The open menu takes the keyboard: typing searches, arrows move through the grid, Enter launches, Esc steps back
+//! (pin bar, power confirmation, query) and then closes. A right-click on an app puts a Pin / Unpin bar in place of
+//! the section header (the renderer draws texts after quads, so a popover over the grid would let labels through).
+
+use std::time::Instant;
+
+use lucent_core::i18n::{self, Dock, Text, tr};
+use lucent_core::win32::power::PowerAction;
+use serde_json::Value;
+
+use super::data::{flag, list, text};
+use super::search::{self, Search};
+use super::caret::Caret;
+use super::ui::{KeyIn, RED, Ui, glyph, inside};
+use super::{Act, Cx, DockWidget, Need, Span};
+use crate::dock::Button;
+use crate::ui::paint::Align;
+use crate::ui::theme::with_alpha;
+
+pub fn make() -> Box<dyn DockWidget> {
+    Box::new(StartMenu::default())
+}
+
+const WIDTH: f32 = 600.0;
+const COLS: usize = 6;
+const ROWS: usize = 3;
+const CELL_H: f32 = 86.0;
+/// A typed command's row: two of them take one line of the grid.
+const CMD_H: f32 = 40.0;
+/// App icon in a grid cell, and the cell's hover tile radius.
+const ICON: f32 = 40.0;
+const CELL_RADIUS: f32 = 14.0;
+/// Search pill height.
+const SEARCH_H: f32 = 42.0;
+/// Round quick-action buttons in the bottom bar.
+const QUICK: f32 = 36.0;
+const LIST_ROW: f32 = 36.0;
+const LIST_H: f32 = LIST_ROW * 7.0;
+const POWER: [(PowerAction, &str, char); 4] = [
+    (PowerAction::Lock, "sysmenu.lock", '\u{E72E}'),
+    (PowerAction::Sleep, "sysmenu.sleep", glyph::MOON),
+    (PowerAction::Restart, "sysmenu.restart", glyph::REFRESH),
+    (PowerAction::Shutdown, "sysmenu.shutdown", glyph::POWER),
+];
+const RADIOS: [&str; 2] = ["wifi", "bluetooth"];
+
+/// A launchable app: its name, launch target and icon key (the target for search hits).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct App {
+    name: String,
+    target: String,
+    icon: String,
+}
+
+/// A Start menu folder, saved in the note `start-folders` as a JSON list.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Group {
+    name: String,
+    apps: Vec<App>,
+    /// Stable id (its key in the grid order); 0 in notes written before ids, given one on load.
+    #[serde(default)]
+    id: u64,
+}
+
+const NOTE: &str = "start-folders";
+/// The grid order: item keys (`key`), JSON list; items it does not list follow in their natural order.
+const ORDER_NOTE: &str = "start-order";
+
+/// A grid item's key in the order note.
+fn key(item: &Item, groups: &[Group]) -> String {
+    match item {
+        Item::App(a, _) => format!("app:{}", a.target.to_lowercase()),
+        Item::Folder(i) => format!("folder:{}", groups.get(*i).map_or(0, |g| g.id)),
+    }
+}
+
+/// `items` sorted by their place in `order` (stable: unlisted ones keep their order, after the listed ones).
+fn ordered(mut items: Vec<Item>, order: &[String], groups: &[Group]) -> Vec<Item> {
+    items.sort_by_key(|it| order.iter().position(|k| *k == key(it, groups)).unwrap_or(usize::MAX));
+    items
+}
+
+/// The order after a reorder: the shown keys first, then the rest of the old order (items past the grid).
+fn new_order(shown: &[String], old: &[String]) -> Vec<String> {
+    shown.iter().cloned().chain(old.iter().filter(|k| !shown.contains(k)).cloned()).collect()
+}
+/// Folder open / close time (s).
+const FOLD_S: f32 = 0.32;
+
+/// A grid cell: an app (with the folder it sits in) or a folder.
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    App(App, Option<usize>),
+    Folder(usize),
+}
+
+/// An app being dragged: where it comes from, where the press started, whether it has left its cell yet.
+#[derive(Clone)]
+struct Drag {
+    item: Item,
+    /// The app (None for a folder) and the folder it comes out of.
+    app: Option<App>,
+    from: Option<usize>,
+    live: bool,
+    /// Where it would land among the other items (the grid shows it there), and the app or folder it would join.
+    ins: Option<usize>,
+    merge: Option<Item>,
+}
+
+/// The hover highlight: one tile that glides to the cell under the cursor and fades out when there is none.
+#[derive(Default)]
+struct Glow {
+    r: [f32; 4],
+    a: f32,
+    at: Option<Instant>,
+}
+
+impl Glow {
+    fn draw(&mut self, ui: &mut Ui, target: Option<[f32; 4]>) {
+        let now = Instant::now();
+        let dt = self.at.map_or(0.0, |t| (now - t).as_secs_f32().min(0.05));
+        self.at = Some(now);
+        let k = 1.0 - (-dt * 20.0).exp();
+        match target {
+            Some(t) => {
+                if self.a < 0.02 {
+                    self.r = t;
+                }
+                for i in 0..4 {
+                    self.r[i] += (t[i] - self.r[i]) * k;
+                }
+                self.a += (1.0 - self.a) * k;
+                if self.r.iter().zip(t).any(|(a, b)| (a - b).abs() > 0.3) || self.a < 0.99 {
+                    ui.moving = true;
+                }
+            }
+            None => {
+                self.a -= self.a * k;
+                if self.a > 0.01 {
+                    ui.moving = true;
+                }
+            }
+        }
+        if self.a > 0.01 {
+            let c = ui.cx.theme.card_hover;
+            let r = self.r;
+            ui.quad(lucent_render::Quad::new(r[0], r[1], r[2], r[3], [c[0], c[1], c[2], c[3] * self.a]).radius(CELL_RADIUS));
+        }
+    }
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let (c1, c3) = (1.2, 2.2);
+    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// Moves `app` out of folder `from` (if any) and into folder `to`, or into a new folder with `onto`.
+/// The source folder is dropped once empty. Returns the folders afterwards.
+fn regroup(mut groups: Vec<Group>, app: &App, from: Option<usize>, to: Option<usize>, onto: Option<&App>, new_name: &str) -> Vec<Group> {
+    if let Some(f) = from.filter(|&f| f < groups.len()) {
+        groups[f].apps.retain(|a| !a.target.eq_ignore_ascii_case(&app.target));
+    }
+    match (to, onto) {
+        (Some(t), _) if t < groups.len() => {
+            if !groups[t].apps.iter().any(|a| a.target.eq_ignore_ascii_case(&app.target)) {
+                groups[t].apps.push(app.clone());
+            }
+        }
+        (_, Some(o)) if !o.target.eq_ignore_ascii_case(&app.target) => {
+            let id = groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+            groups.push(Group { name: new_name.into(), apps: vec![o.clone(), app.clone()], id });
+        }
+        _ => {}
+    }
+    if let Some(f) = from.filter(|&f| f < groups.len() && groups[f].apps.is_empty()) {
+        groups.remove(f);
+    }
+    groups
+}
+
+#[derive(Default)]
+struct StartMenu {
+    groups: Vec<Group>,
+    /// Grid order (keys) and its note text.
+    order: Vec<String>,
+    order_raw: Option<String>,
+    /// Drawn cell positions by key, gliding to their slots (reorder animation), and when they last moved.
+    pos: std::collections::HashMap<String, [f32; 2]>,
+    pos_at: Option<Instant>,
+    /// The note text `groups` came from (None until it is read).
+    raw: Option<String>,
+    drag: Option<Drag>,
+    /// The open (or closing) folder, its cell, and the open fraction 0..1 heading to `fold_open`.
+    fold: Option<usize>,
+    fold_from: [f32; 4],
+    fold_t: f32,
+    fold_open: bool,
+    fold_at: Option<Instant>,
+    glow: Glow,
+    fold_glow: Glow,
+    /// The open folder's name while it is being edited.
+    renaming: Option<String>,
+    name_caret: Caret,
+    query: String,
+    caret: Caret,
+    /// The commands and files the query finds (the bar's search, minus its apps), above the app results.
+    cmds: Search,
+    /// Commands first, then the grid; `default_pick` until the arrows move it.
+    selected: usize,
+    picked: bool,
+    all_apps: bool,
+    /// The app a right-click picked: the header becomes its Pin / Unpin bar.
+    pin_bar: Option<App>,
+    /// The pin bar's « Désinstaller » was clicked once: the next click runs it.
+    uninstall_armed: bool,
+    /// A right-clicked folder (and its cell): the header becomes its Rename / Delete bar.
+    folder_bar: Option<(usize, [f32; 4])>,
+    power_open: bool,
+    /// The profiles row above the options, a right-clicked profile's Rename / Delete bar (Delete asked once more),
+    /// and a profile being renamed (old name, typed text).
+    profiles_open: bool,
+    profile_bar: Option<String>,
+    profile_del_armed: bool,
+    profile_renaming: Option<(String, String)>,
+    profile_caret: Caret,
+    /// Restart / Shut down waiting for their confirmation.
+    armed: Option<PowerAction>,
+    /// A switched radio, held until a sample agrees or 15 s passed (the radios are re-read every 5th sample).
+    held: [Option<(bool, Instant)>; 2],
+    /// The Wi-Fi (0) or Bluetooth (1) list open under the radio pills.
+    radio_list: Option<usize>,
+}
+
+fn pins(cx: &Cx) -> Vec<App> {
+    cx.data
+        .get("dock:pins")
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|p| App { name: text(p, "name").into(), target: text(p, "path").into(), icon: text(p, "iconKey").into() })
+        .collect()
+}
+
+fn is_pinned(cx: &Cx, target: &str) -> bool {
+    cx.data.get("dock:pins").as_array().is_some_and(|l| l.iter().any(|p| text(p, "path").eq_ignore_ascii_case(target)))
+}
+
+fn hit(h: &Value) -> App {
+    let path = text(h, "path").to_string();
+    App { name: text(h, "name").into(), icon: path.clone(), target: path }
+}
+
+/// What Enter runs before any arrow key: the app whose name the query starts, else the command it says, else the best
+/// app, else the first command. While the app results are on their way, nothing (« power » must not beat PowerPoint).
+fn default_pick(q: &str, fresh: bool, cmds: &[search::Item], apps: &[Item]) -> Option<usize> {
+    use lucent_core::win32::app_search::fold;
+    if !fresh {
+        return None;
+    }
+    let what = super::say::subject(q).map_or_else(|| fold(q.trim()), |(s, _)| fold(&s));
+    let q = fold(q.trim());
+    let named = matches!(apps.first(), Some(Item::App(a, _)) if fold(&a.name).starts_with(&what));
+    let said = cmds.iter().position(|c| search::said(c, &q));
+    match said {
+        Some(i) if !named => Some(i),
+        _ if !apps.is_empty() => Some(cmds.len()),
+        _ => (!cmds.is_empty()).then_some(0),
+    }
+}
+
+impl StartMenu {
+    /// The app results for the current query arrived.
+    fn fresh(&self, cx: &Cx) -> bool {
+        text(cx.data.get("search"), "query") == self.query
+    }
+
+    /// The command rows and the grid under them, cut to the menu's fixed height, and whether a search is on.
+    fn results(&self, cx: &Cx) -> (Vec<search::Item>, Vec<Item>, bool) {
+        let (mut grid, searching) = self.grid(cx);
+        if !searching {
+            return (Vec::new(), grid, false);
+        }
+        let alone = grid.is_empty() && self.fresh(cx);
+        let mut cmds = self.cmds.items(cx);
+        // The web search only when nothing else answers.
+        cmds.retain(|c| !matches!(c, search::Item::App { .. }) && (alone || !matches!(c, search::Item::Web(_))));
+        // Commands, then files, then the rest: the room is short.
+        cmds.sort_by_key(|c| match c {
+            search::Item::File { .. } => 1,
+            search::Item::Widget(_) => 2,
+            search::Item::Url(_) | search::Item::Web(_) => 3,
+            _ => 0,
+        });
+        cmds.truncate(if alone { 2 * ROWS } else { 2 * (ROWS - 1) });
+        grid.truncate(COLS * (ROWS - cmds.len().div_ceil(2)));
+        (cmds, grid, true)
+    }
+
+    /// The selected entry (commands, then grid), if any.
+    fn pick(&self, cx: &Cx, cmds: &[search::Item], grid: &[Item]) -> Option<usize> {
+        let n = cmds.len() + grid.len();
+        if n == 0 {
+            None
+        } else if self.picked || self.query.trim().is_empty() {
+            Some(self.selected.min(n - 1))
+        } else {
+            default_pick(&self.query, self.fresh(cx), cmds, grid)
+        }
+    }
+
+    fn run_command(&mut self, ui: &mut Ui, cmd: &search::Item) {
+        // False: Restart / Shut down wait for a second Enter or click.
+        if self.cmds.run(ui, cmd) {
+            self.query.clear();
+            ui.close_flyout = true;
+        }
+    }
+
+    /// The grid: the search results for the current query (once they arrive), else the folders then the pins that
+    /// sit in none of them.
+    fn grid(&self, cx: &Cx) -> (Vec<Item>, bool) {
+        if self.query.trim().is_empty() {
+            let inside = |p: &App| self.groups.iter().any(|g| g.apps.iter().any(|a| a.target.eq_ignore_ascii_case(&p.target)));
+            let items = (0..self.groups.len()).map(Item::Folder).chain(pins(cx).into_iter().filter(|p| !inside(p)).map(|p| Item::App(p, None)));
+            let items = ordered(items.collect(), &self.order, &self.groups);
+            return (items.into_iter().take(COLS * ROWS).collect(), false);
+        }
+        let r = cx.data.get("search");
+        // Typed paths answer with paths: the launcher widget opens those, the menu lists apps only.
+        let fresh = text(r, "query") == self.query && !flag(r, "paths");
+        let hits = if fresh { list(r, "hits").iter().map(|h| Item::App(hit(h), None)).take(COLS * ROWS).collect() } else { Vec::new() };
+        (hits, true)
+    }
+
+    fn sync(&mut self, cx: &Cx) {
+        if let Some(raw) = cx.data.get(&format!("note:{NOTE}")).as_str() {
+            if self.raw.as_deref() != Some(raw) {
+                self.raw = Some(raw.to_string());
+                self.groups = serde_json::from_str(raw).unwrap_or_default();
+                // Folders from before ids: give each a distinct one.
+                let mut next = self.groups.iter().map(|g| g.id).max().unwrap_or(0);
+                for g in self.groups.iter_mut().filter(|g| g.id == 0) {
+                    next += 1;
+                    g.id = next;
+                }
+            }
+        }
+        if let Some(raw) = cx.data.get(&format!("note:{ORDER_NOTE}")).as_str() {
+            if self.order_raw.as_deref() != Some(raw) {
+                self.order_raw = Some(raw.to_string());
+                self.order = serde_json::from_str(raw).unwrap_or_default();
+            }
+        }
+    }
+
+    fn save(&mut self, ui: &mut Ui, groups: Vec<Group>) {
+        let text = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".into());
+        ui.act(Act::NoteSave(NOTE.into(), text.clone()));
+        self.raw = Some(text);
+        self.groups = groups;
+        if self.fold.is_some_and(|f| f >= self.groups.len()) {
+            self.fold = None;
+            self.fold_t = 0.0;
+        }
+    }
+
+    fn save_order(&mut self, ui: &mut Ui, order: Vec<String>) {
+        let text = serde_json::to_string(&order).unwrap_or_else(|_| "[]".into());
+        ui.act(Act::NoteSave(ORDER_NOTE.into(), text.clone()));
+        self.order_raw = Some(text);
+        self.order = order;
+    }
+
+    fn open_folder(&mut self, ui: &mut Ui, i: usize, from: [f32; 4]) {
+        self.fold = Some(i);
+        self.fold_from = from;
+        self.fold_open = true;
+        self.fold_at = None;
+        self.fold_glow = Glow::default();
+        ui.moving = true;
+    }
+
+    /// Ends a rename: keeps the typed name (unless blank) or drops it.
+    fn finish_rename(&mut self, ui: &mut Ui, keep: bool) {
+        let Some(name) = self.renaming.take() else { return };
+        let name = name.trim();
+        if let (true, false, Some(f)) = (keep, name.is_empty(), self.fold) {
+            if self.groups.get(f).is_some_and(|g| g.name != name) {
+                let mut g = self.groups.clone();
+                g[f].name = name.into();
+                self.save(ui, g);
+            }
+        }
+    }
+
+    fn close_folder(&mut self, ui: &mut Ui) {
+        self.finish_rename(ui, true);
+        self.fold_open = false;
+        self.fold_at = None;
+        ui.moving = true;
+    }
+
+    fn radio(&mut self, cx: &Cx, i: usize) -> Option<bool> {
+        let real = cx.data.sample().and_then(|s| s.get("radios")).and_then(|r| r.get(RADIOS[i])).and_then(Value::as_bool);
+        if let Some((on, at)) = self.held[i] {
+            if real == Some(on) || at.elapsed().as_secs() >= 15 {
+                self.held[i] = None;
+            } else {
+                return Some(on);
+            }
+        }
+        real
+    }
+
+    fn launch(&mut self, ui: &mut Ui, app: &App) {
+        ui.act(Act::Launch(app.target.clone()));
+        self.query.clear();
+        ui.close_flyout = true;
+    }
+
+    fn set_query(&mut self, ui: &mut Ui, q: String) {
+        self.query = q;
+        self.selected = 0;
+        self.picked = false;
+        self.pin_bar = None;
+        self.cmds.set_query(ui, self.query.clone());
+    }
+
+    fn select(&mut self, i: usize) {
+        self.selected = i;
+        self.picked = true;
+    }
+
+    fn keys(&mut self, ui: &mut Ui) {
+        let cx = ui.cx;
+        for k in ui.keys() {
+            // Renaming a profile: the keys edit its name; Enter keeps it, Esc drops it.
+            if let Some((old, name)) = self.profile_renaming.as_mut() {
+                match k {
+                    KeyIn::Enter => {
+                        let (old, name) = (old.clone(), name.trim().to_string());
+                        self.profile_renaming = None;
+                        if !name.is_empty() && name != old {
+                            ui.act(Act::Profile(super::act::ProfileOp::Rename(old, name)));
+                        }
+                    }
+                    KeyIn::Escape => self.profile_renaming = None,
+                    _ => {
+                        self.profile_caret.key(name, &k);
+                    }
+                }
+                continue;
+            }
+            // Renaming the open folder: the keys edit its name; Enter keeps it, Esc drops it.
+            if let Some(name) = self.renaming.as_mut() {
+                match k {
+                    KeyIn::Enter => self.finish_rename(ui, true),
+                    KeyIn::Escape => self.finish_rename(ui, false),
+                    _ => {
+                        self.name_caret.key(name, &k);
+                    }
+                }
+                continue;
+            }
+            let (cmds, grid, _) = self.results(cx);
+            let (m, n) = (cmds.len(), grid.len());
+            let pick = self.pick(cx, &cmds, &grid);
+            // The selected grid cell.
+            let cell = pick.unwrap_or(m).checked_sub(m).filter(|_| n > 0);
+            // Left / Right walk the grid while an app is selected; the other editing keys go to the search.
+            if !(cell.is_some() && matches!(k, KeyIn::Left | KeyIn::Right)) {
+                let mut q = self.query.clone();
+                if self.caret.key(&mut q, &k) {
+                    if q != self.query {
+                        self.set_query(ui, q);
+                    }
+                    continue;
+                }
+            }
+            match k {
+                // Reading order: Right moves back in a right-to-left menu.
+                KeyIn::Right | KeyIn::Left => {
+                    if let Some(c) = cell {
+                        let forward = (k == KeyIn::Right) != cx.rtl;
+                        self.select(m + if forward { (c + 1) % n } else { (c + n - 1) % n });
+                    }
+                }
+                KeyIn::Down if m + n > 0 => self.select(match (cell, pick) {
+                    (Some(c), Some(_)) => m + (c + COLS).min(n - 1),
+                    (_, Some(i)) => (i + 1).min(m + n - 1),
+                    (_, None) => 0,
+                }),
+                KeyIn::Up if m + n > 0 => self.select(match (cell, pick) {
+                    (Some(c), Some(_)) if c >= COLS => m + c - COLS,
+                    // The grid's first line: up to the last command.
+                    (Some(c), Some(_)) => if m > 0 { m - 1 } else { c.saturating_sub(COLS) },
+                    (_, i) => i.unwrap_or(0).saturating_sub(1),
+                }),
+                KeyIn::Enter => {
+                    let Some(i) = pick else { continue };
+                    if let Some(cmd) = cmds.get(i) {
+                        // Held here: a second Enter confirms this same row.
+                        self.select(i);
+                        self.run_command(ui, cmd);
+                    } else if let Some(Item::App(app, _)) = grid.get(i - m) {
+                        self.launch(ui, app);
+                    }
+                }
+                KeyIn::Escape => {
+                    let stepped_back = self.pin_bar.take().is_some() || self.folder_bar.take().is_some() || self.profile_bar.take().is_some() || self.armed.take().is_some();
+                    if stepped_back {
+                        continue;
+                    }
+                    if self.fold.is_some() && self.fold_open {
+                        self.close_folder(ui);
+                        continue;
+                    }
+                    if self.profiles_open {
+                        self.profiles_open = false;
+                        continue;
+                    }
+                    if self.power_open {
+                        self.power_open = false;
+                    } else if !self.query.is_empty() {
+                        self.set_query(ui, String::new());
+                    } else if self.all_apps {
+                        self.all_apps = false;
+                    } else {
+                        ui.close_flyout = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The section header, or the Pin / Unpin bar of a right-clicked app. Returns its height.
+    fn header(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, searching: bool) -> f32 {
+        let cx = ui.cx;
+        let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+        let cy = y + 14.0;
+        // Right-clicked folder: Rename (opens it with its name in edit) and Delete (its apps go back to the grid).
+        if let Some((i, cell)) = self.folder_bar {
+            let Some(g) = self.groups.get(i).cloned() else {
+                self.folder_bar = None;
+                return 28.0;
+            };
+            let s = super::folder::s;
+            let end = if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 };
+            let (del, delete) = ui.pill_button(end, cy, s(cx.lang, "Supprimer", "Delete"), 12.0, !cx.rtl);
+            ui.quad(lucent_render::Quad::new(del[0], del[1], del[2], del[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, 0.8)));
+            let next = if cx.rtl { del[0] + del[2] + 8.0 } else { del[0] - 8.0 };
+            let (ren, rename) = ui.pill_button(next, cy, s(cx.lang, "Renommer", "Rename"), 12.0, !cx.rtl);
+            let name_w = r[2] - del[2] - ren[2] - 56.0;
+            ui.label(&g.name, 13.0, 600, ui.at(r, 0.0, name_w), name_w, cy, Align::Start, text_c);
+            if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, muted, None) {
+                self.folder_bar = None;
+            }
+            if rename {
+                self.folder_bar = None;
+                self.open_folder(ui, i, cell);
+                self.name_caret = Caret::default();
+                self.renaming = Some(g.name.clone());
+            } else if delete {
+                self.folder_bar = None;
+                let mut gs = self.groups.clone();
+                gs.remove(i);
+                self.save(ui, gs);
+            }
+            return 28.0;
+        }
+        if let Some(app) = self.pin_bar.clone() {
+            let pinned = is_pinned(cx, &app.target);
+            let label = i18n::dock(cx.lang, if pinned { Dock::Unpin } else { Dock::Pin });
+            let end = if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 };
+            let (b, go) = ui.pill_button(end, cy, label, 12.0, !cx.rtl);
+            // « Désinstaller », then « Oui, désinstaller X » on a second click.
+            let un_label = if self.uninstall_armed {
+                i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)])
+            } else {
+                i18n::ui(cx.lang, "apps.uninstall").to_string()
+            };
+            let next = if cx.rtl { b[0] + b[2] + 8.0 } else { b[0] - 8.0 };
+            // « Jeux » is part of Lucent: nothing to uninstall.
+            let own = app.target == super::act::GAMES_APP;
+            let (ub, un) = if own { ([next, cy, 0.0, 0.0], false) } else { ui.pill_button(next, cy, &un_label, 12.0, !cx.rtl) };
+            if !own {
+                ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.uninstall_armed { 0.9 } else { 0.5 })));
+            }
+            if un {
+                if self.uninstall_armed {
+                    ui.act(Act::Uninstall(app.target.clone(), app.name.clone()));
+                    self.pin_bar = None;
+                    self.uninstall_armed = false;
+                    ui.close_flyout = true;
+                    return 28.0;
+                }
+                self.uninstall_armed = true;
+            }
+            let name_w = r[2] - b[2] - ub[2] - 48.0;
+            ui.label(&app.name, 13.0, 600, ui.at(r, 0.0, name_w), name_w, cy, Align::Start, text_c);
+            if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, muted, None) {
+                self.pin_bar = None;
+                self.uninstall_armed = false;
+            }
+            if go {
+                ui.act(if pinned { Act::Unpin(app.target.clone()) } else { Act::Pin(app.target.clone(), app.name.clone()) });
+                self.pin_bar = None;
+            }
+            return 28.0;
+        }
+        let title = if self.all_apps && !searching {
+            tr(cx.lang, Text::AllApps)
+        } else {
+            cx.t(if searching { "sysmenu.results" } else { "sysmenu.pinned" })
+        };
+        ui.label(title, 13.0, 600, ui.at(r, 0.0, r[2] / 2.0), r[2] / 2.0, cy, Align::Start, text_c);
+        if !searching {
+            // « All apps › » / « ‹ Pinned »: the arrow points the way the list goes in this reading direction.
+            let back = self.all_apps;
+            let label = if back { cx.t("sysmenu.pinned") } else { tr(cx.lang, Text::AllApps) };
+            let end = if cx.rtl { r[0] } else { r[0] + r[2] };
+            let (pb, go) = ui.pill_button(end, cy, label, 12.0, !cx.rtl);
+            if go {
+                self.all_apps = !back;
+                ui.input.scroll.remove(&ui.id(2));
+                ui.moving = true;
+            }
+            // « + »: a new empty folder (apps are dragged into it).
+            if !back {
+                let x = if cx.rtl { pb[0] + pb[2] + 6.0 } else { pb[0] - 30.0 };
+                if ui.icon_button([x, cy - crate::widgets::ls(12.0), 24.0, 24.0], '\u{E710}', 11.0, cx.theme.muted, None) {
+                    let mut g = self.groups.clone();
+                    let id = g.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+                    g.push(Group { name: super::folder::s(cx.lang, "Dossier", "Folder").into(), apps: Vec::new(), id });
+                    self.save(ui, g);
+                }
+            }
+        }
+        28.0
+    }
+
+    /// One grid cell (app or folder). `from` is the folder an app sits in (drag source).
+    fn cell(&mut self, ui: &mut Ui, item: &Item, b: [f32; 4]) {
+        let cx = ui.cx;
+        let dragging = self.drag.as_ref().is_some_and(|d| d.live);
+        // A press starts a possible drag (pins and folder apps only, never search results).
+        if let Some((x, y, Button::Left)) = ui.input.press {
+            if ui.enabled && self.query.trim().is_empty() && inside(b, (x, y)) {
+                let (app, from) = match item {
+                    Item::App(a, f) => (Some(a.clone()), *f),
+                    Item::Folder(_) => (None, None),
+                };
+                self.drag = Some(Drag { item: item.clone(), app, from, live: false, ins: None, merge: None });
+            }
+        }
+        let is_source = |d: &Option<Drag>, a: &App| d.as_ref().is_some_and(|d| d.live && d.app.as_ref().is_some_and(|x| x.target == a.target));
+        let saved = ui.alpha;
+        match item {
+            Item::App(app, _) => {
+                if !dragging && ui.clicked(b) {
+                    self.launch(ui, app);
+                }
+                if !dragging && ui.clicked_with(b, Button::Right) {
+                    self.folder_bar = None;
+                    self.uninstall_armed = false;
+                    self.pin_bar = Some(app.clone());
+                }
+                if is_source(&self.drag, app) {
+                    ui.alpha *= 0.3;
+                }
+                // Pressed: the icon sinks a little.
+                let s = if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
+                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s]);
+                ui.label(&app.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
+            }
+            Item::Folder(i) => {
+                let Some(g) = self.groups.get(*i).cloned() else { return };
+                if !dragging && ui.clicked(b) {
+                    self.open_folder(ui, *i, b);
+                }
+                if !dragging && ui.clicked_with(b, Button::Right) {
+                    self.pin_bar = None;
+                    self.folder_bar = Some((*i, b));
+                }
+                // A drag hovering the folder swells it, like it is about to take the app.
+                let over = dragging && ui.hovered(b);
+                let s = if over { ICON + 6.0 } else if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
+                let f = [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s];
+                folder_icon(ui, &g, f);
+                ui.label(&g.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
+            }
+        }
+        ui.alpha = saved;
+    }
+
+    /// Starts a drag once the press moved 6 px, draws the dragged icon under the cursor, and on release drops it:
+    /// onto a folder (moves it in), onto another app (a new folder with both), elsewhere out of its folder.
+    fn drag_step(&mut self, ui: &mut Ui, shown: &[Item]) {
+        let Some(d) = self.drag.clone() else { return };
+        let (cx_, cy_) = ui.input.cursor;
+        if !d.live {
+            let moved = ui.input.press_at.is_some_and(|(x, y, _)| (x - cx_).hypot(y - cy_) > 6.0);
+            if !ui.input.down {
+                self.drag = None;
+            } else if moved {
+                self.drag = Some(Drag { live: true, ..d });
+                ui.moving = true;
+            }
+            return;
+        }
+        ui.moving = true;
+        let s = ICON + 8.0;
+        let ghost = [cx_ - s / 2.0, cy_ - s / 2.0, s, s];
+        match (&d.app, &d.item) {
+            (Some(app), _) => ui.app_icon(&app.icon, ghost),
+            (None, Item::Folder(i)) => {
+                if let Some(g) = self.groups.get(*i).cloned() {
+                    folder_icon(ui, &g, ghost);
+                }
+            }
+            _ => {}
+        }
+        if ui.input.down {
+            return;
+        }
+        self.drag = None;
+        let name = super::folder::s(ui.cx.lang, "Dossier", "Folder");
+        let Some(app) = d.app.clone() else {
+            // A folder: only its place changes.
+            if d.ins.is_some() {
+                let keys: Vec<String> = shown.iter().map(|it| key(it, &self.groups)).collect();
+                self.save_order(ui, new_order(&keys, &self.order));
+            }
+            return;
+        };
+        match d.merge {
+            Some(Item::Folder(j)) => {
+                let g = regroup(self.groups.clone(), &app, d.from, Some(j), None, name);
+                self.save(ui, g);
+            }
+            Some(Item::App(o, _)) => {
+                // The new folder takes the place of the app it was dropped on.
+                let at = key(&Item::App(o.clone(), None), &self.groups);
+                let g = regroup(self.groups.clone(), &app, d.from, None, Some(&o), name);
+                let fkey = format!("folder:{}", g.last().map_or(0, |x| x.id));
+                self.save(ui, g);
+                let keys: Vec<String> = shown.iter().map(|it| key(it, &self.groups)).map(|k| if k == at { fkey.clone() } else { k }).collect();
+                self.save_order(ui, new_order(&keys, &self.order));
+            }
+            _ if d.ins.is_some() => {
+                // Out of its folder (if it was in one) and into its new place.
+                if d.from.is_some() {
+                    let g = regroup(self.groups.clone(), &app, d.from, None, None, name);
+                    self.save(ui, g);
+                }
+                let keys: Vec<String> = shown.iter().map(|it| match it {
+                    Item::App(a, _) => format!("app:{}", a.target.to_lowercase()),
+                    Item::Folder(_) => key(it, &self.groups),
+                }).collect();
+                self.save_order(ui, new_order(&keys, &self.order));
+            }
+            _ if d.from.is_some() && !self.fold_open => {
+                let g = regroup(self.groups.clone(), &app, d.from, None, None, name);
+                self.save(ui, g);
+            }
+            _ => {}
+        }
+    }
+
+    /// The profiles row: one pill per profile (the active one ringed in the accent), « + » saves the current setup
+    /// as a new one. A right-click on a pill gives its Rename / Delete bar. Returns the y under it.
+    fn profiles_row(&mut self, ui: &mut Ui, r: [f32; 4], y: f32) -> f32 {
+        use super::act::ProfileOp;
+        let cx = ui.cx;
+        let s = super::folder::s;
+        let p = cx.data.get("profiles");
+        let active = p.get("active").and_then(Value::as_str).map(str::to_string);
+        let names: Vec<String> = list(p, "names").iter().filter_map(Value::as_str).map(str::to_string).collect();
+        let cy = y + 16.0;
+        if let Some((old, name)) = self.profile_renaming.clone() {
+            let f = [r[0] + 6.0, y + 2.0, r[2] - 12.0, 28.0];
+            ui.quad(lucent_render::Quad::new(f[0] - 6.0, f[1], f[2] + 12.0, f[3], [1.0, 1.0, 1.0, 0.08]).radius(8.0).border(1.0, with_alpha(cx.theme.accent, 0.7)));
+            ui.edit_line(f, &name, &old, Some(&mut self.profile_caret), 13.0);
+            return y + 40.0;
+        }
+        if let Some(name) = self.profile_bar.clone() {
+            let end = if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 };
+            let del_label = if self.profile_del_armed { s(cx.lang, "Oui, supprimer", "Yes, delete") } else { s(cx.lang, "Supprimer", "Delete") };
+            let (del, delete) = ui.pill_button(end, cy, del_label, 12.0, !cx.rtl);
+            ui.quad(lucent_render::Quad::new(del[0], del[1], del[2], del[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.profile_del_armed { 0.9 } else { 0.5 })));
+            let next = if cx.rtl { del[0] + del[2] + 8.0 } else { del[0] - 8.0 };
+            let (ren, rename) = ui.pill_button(next, cy, s(cx.lang, "Renommer", "Rename"), 12.0, !cx.rtl);
+            let nw = r[2] - del[2] - ren[2] - 56.0;
+            ui.label(&name, 13.0, 600, ui.at(r, 0.0, nw), nw, cy, Align::Start, cx.theme.text);
+            if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, cx.theme.muted, None) {
+                self.profile_bar = None;
+            }
+            if rename {
+                self.profile_bar = None;
+                self.profile_caret = Caret::default();
+                self.profile_renaming = Some((name.clone(), name));
+            } else if delete {
+                if self.profile_del_armed {
+                    ui.act(Act::Profile(ProfileOp::Delete(name)));
+                    self.profile_bar = None;
+                }
+                self.profile_del_armed = !self.profile_del_armed;
+            }
+            return y + 40.0;
+        }
+        // Pills from the reading start, wrapping to a new line when full.
+        let mut x = if cx.rtl { r[0] + r[2] } else { r[0] };
+        let mut line = 0.0;
+        let mut place = |ui: &mut Ui, text: &str, line: &mut f32| -> ([f32; 4], bool) {
+            let w = ui.measure(text, 12.0, 500) + 24.0;
+            let room = if cx.rtl { x - r[0] } else { r[0] + r[2] - x };
+            if w > room && room < r[2] {
+                *line += 34.0;
+                x = if cx.rtl { r[0] + r[2] } else { r[0] };
+            }
+            let out = ui.pill_button(x, cy + *line, text, 12.0, cx.rtl);
+            x = if cx.rtl { out.0[0] - 6.0 } else { out.0[0] + out.0[2] + 6.0 };
+            out
+        };
+        for name in &names {
+            let (b, go) = place(ui, name, &mut line);
+            if active.as_deref() == Some(name.as_str()) {
+                ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.5, cx.theme.accent));
+            }
+            if go && active.as_deref() != Some(name.as_str()) {
+                ui.act(Act::Profile(ProfileOp::Switch(name.clone())));
+            }
+            if ui.clicked_with(b, Button::Right) {
+                self.profile_bar = Some(name.clone());
+                self.profile_del_armed = false;
+            }
+        }
+        let add = if names.is_empty() { s(cx.lang, "+ Enregistrer ce profil", "+ Save this setup") } else { "+" };
+        if place(ui, add, &mut line).1 {
+            ui.act(Act::Profile(ProfileOp::New));
+        }
+        y + 40.0 + line
+    }
+
+    /// The open folder: a panel grown from its cell over the grid area, with its apps.
+    fn folder_panel(&mut self, ui: &mut Ui, area: [f32; 4], t: f32) -> Option<[f32; 4]> {
+        let fi = self.fold?;
+        let g = self.groups.get(fi)?.clone();
+        let cx = ui.cx;
+        let e = if self.fold_open { ease_out_back(t) } else { t * t * (3.0 - 2.0 * t) };
+        let p = lerp4(self.fold_from, area, e);
+        let radius = CELL_RADIUS + (20.0 - CELL_RADIUS) * e.clamp(0.0, 1.0);
+        let saved = ui.alpha;
+        ui.alpha = saved * t.clamp(0.0, 1.0).sqrt();
+        ui.quad(lucent_render::Quad::new(p[0], p[1], p[2], p[3], cx.theme.track).radius(radius).border(1.0, [1.0, 1.0, 1.0, 0.08]));
+        // The contents fade in over the second half and ride up a little.
+        let c = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
+        ui.alpha = saved * c;
+        let enabled = ui.enabled;
+        ui.enabled = enabled && t > 0.9 && self.fold_open;
+        let rise = (1.0 - c) * 10.0;
+        let cy = area[1] + 18.0 + rise;
+        let inner = [area[0] + 12.0, area[1], area[2] - 24.0, area[3]];
+        // The name: click it to rename (a field with a caret), Enter or a click elsewhere keeps it.
+        let nw = inner[2] / 2.0;
+        let name_r = [ui.at(inner, 0.0, nw), cy - crate::widgets::ls(14.0), nw, 28.0];
+        if let Some(name) = self.renaming.clone() {
+            ui.quad(lucent_render::Quad::new(name_r[0] - 6.0, name_r[1], name_r[2] + 12.0, name_r[3], [1.0, 1.0, 1.0, 0.08]).radius(8.0).border(1.0, with_alpha(cx.theme.accent, 0.7)));
+            ui.edit_line(name_r, &name, "", Some(&mut self.name_caret), 14.0);
+        } else {
+            if ui.hovered(name_r) {
+                ui.quad(lucent_render::Quad::new(name_r[0] - 6.0, name_r[1], name_r[2] + 12.0, name_r[3], [1.0, 1.0, 1.0, 0.05]).radius(8.0));
+            }
+            ui.label(&g.name, 14.0, 600, name_r[0], nw, cy, Align::Start, cx.theme.text);
+            if ui.clicked(name_r) {
+                self.name_caret = Caret::default();
+                self.renaming = Some(g.name.clone());
+            }
+        }
+        let close = [ui.at(inner, inner[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
+        let mut closing = ui.icon_button(close, glyph::CLOSE, 10.0, cx.theme.muted, None);
+        let cw = inner[2] / COLS as f32;
+        let top = area[1] + 38.0 + rise;
+        let rects: Vec<[f32; 4]> = (0..g.apps.len().min(COLS * 2))
+            .map(|k| [ui.at(inner, (k % COLS) as f32 * cw, cw), top + (k / COLS) as f32 * CELL_H, cw - 4.0, CELL_H - 4.0])
+            .collect();
+        let dragging = self.drag.as_ref().is_some_and(|d| d.live);
+        let target = if dragging { None } else { rects.iter().copied().find(|b| ui.hovered(*b)) };
+        let mut glow = std::mem::take(&mut self.fold_glow);
+        glow.draw(ui, target);
+        self.fold_glow = glow;
+        for (app, b) in g.apps.iter().zip(&rects) {
+            self.cell(ui, &Item::App(app.clone(), Some(fi)), *b);
+        }
+        if g.apps.is_empty() {
+            let msg = super::folder::s(cx.lang, "Glissez des apps sur ce dossier", "Drag apps onto this folder");
+            ui.label(msg, 12.0, 400, inner[0], inner[2], area[1] + area[3] / 2.0, Align::Center, cx.theme.muted);
+        }
+        // A click on an empty spot of the panel ends a rename, or else closes the folder.
+        let on_app = rects.iter().any(|b| inside(*b, ui.input.cursor));
+        if ui.clicked(area) && !on_app && !inside(name_r, ui.input.cursor) && !inside(close, ui.input.cursor) {
+            if self.renaming.is_some() {
+                self.finish_rename(ui, true);
+            } else {
+                closing = true;
+            }
+        }
+        if closing {
+            self.close_folder(ui);
+        }
+        ui.enabled = enabled;
+        ui.alpha = saved;
+        Some(p)
+    }
+
+    fn all_list(&mut self, ui: &mut Ui, r: [f32; 4], y: f32) -> f32 {
+        let cx = ui.cx;
+        let apps: Vec<App> = cx.data.get("apps:all").as_array().into_iter().flatten().map(hit).collect();
+        if apps.is_empty() {
+            ui.label(cx.t("common.loading"), 12.0, 400, r[0], r[2], y + LIST_H / 2.0, Align::Center, cx.theme.muted);
+            return LIST_H;
+        }
+        // A letter heading wherever the first letter changes.
+        let mut rows: Vec<Result<&App, char>> = Vec::with_capacity(apps.len() + 30);
+        let mut last = None;
+        for a in &apps {
+            let c = a.name.chars().next().map(|c| if c.is_alphabetic() { c.to_uppercase().next().unwrap_or(c) } else { '#' });
+            if c != last {
+                if let Some(c) = c {
+                    rows.push(Err(c));
+                }
+                last = c;
+            }
+            rows.push(Ok(a));
+        }
+        let mut picked = None;
+        let (text_c, accent) = (cx.theme.text, cx.theme.accent);
+        ui.scroll(2, [r[0], y, r[2], LIST_H], rows.len() as f32 * LIST_ROW, |ui, off| {
+            for (k, row) in rows.iter().enumerate() {
+                let ry = y + k as f32 * LIST_ROW - off;
+                if ry + LIST_ROW < y || ry > y + LIST_H {
+                    continue;
+                }
+                let b = [r[0], ry, r[2] - 6.0, LIST_ROW - 2.0];
+                let cy = ry + (LIST_ROW - 2.0) / 2.0;
+                match row {
+                    Err(c) => {
+                        ui.label(&c.to_string(), 12.0, 600, ui.at(b, 10.0, 40.0), 40.0, cy, Align::Start, accent);
+                    }
+                    Ok(app) => {
+                        if ui.row(b) {
+                            picked = Some(((*app).clone(), false));
+                        }
+                        if ui.clicked_with(b, Button::Right) {
+                            picked = Some(((*app).clone(), true));
+                        }
+                        ui.app_icon(&app.icon, [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0]);
+                        let tw = b[2] - 48.0;
+                        ui.label(&app.name, 13.0, 400, ui.at(b, 42.0, tw), tw, cy, Align::Start, text_c);
+                    }
+                }
+            }
+        });
+        match picked {
+            Some((app, true)) => {
+                self.uninstall_armed = false;
+                self.pin_bar = Some(app);
+            }
+            Some((app, false)) => self.launch(ui, &app),
+            None => {}
+        }
+        LIST_H
+    }
+
+    /// The bottom bar: round quick actions (Wi-Fi, Bluetooth, folders, Windows settings) at the start, Lucent settings
+    /// and power at the end. A left click on a radio switches it, a right click lists its networks / devices above.
+    /// Power: its row of actions (or the Restart / Shut down confirmation) opens above the bar.
+    fn footer(&mut self, ui: &mut Ui, r: [f32; 4], mut y: f32) -> f32 {
+        let cx = ui.cx;
+        let top = y;
+        if let Some(i) = self.radio_list {
+            let on = self.radio(cx, i);
+            y = super::system::radio_list(ui, r, y, i, on) + 8.0;
+        }
+        if let Some(a) = self.armed {
+            let (_, label, _) = POWER.iter().find(|p| p.0 == a).copied().unwrap_or(POWER[3]);
+            let ask = cx.t(if a == PowerAction::Restart { "sysmenu.confirmRestart" } else { "sysmenu.confirmShutdown" });
+            let used = ui.wrapped(ask, 12.0, 400, r[0] + 4.0, r[2] - 8.0, y + 4.0, 16.0, cx.theme.text);
+            y += used + 10.0;
+            let end = if cx.rtl { r[0] } else { r[0] + r[2] };
+            let (b, go) = ui.pill_button(end, y + 12.0, cx.t(label), 12.0, !cx.rtl);
+            let cancel_at = if cx.rtl { b[0] + b[2] + 8.0 } else { b[0] - 8.0 };
+            let (_, cancel) = ui.pill_button(cancel_at, y + 12.0, cx.t("sysmenu.cancel"), 12.0, !cx.rtl);
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, 0.8)));
+            if go {
+                ui.act(Act::Power(a));
+                self.armed = None;
+                self.power_open = false;
+                ui.close_flyout = true;
+            } else if cancel {
+                self.armed = None;
+            }
+            y += 32.0;
+        } else if self.power_open {
+            let w = (r[2] - 3.0 * 6.0) / 4.0;
+            for (i, (a, label, g)) in POWER.into_iter().enumerate() {
+                let b = [ui.at(r, i as f32 * (w + 6.0), w), y, w, 38.0];
+                ui.panel(b);
+                if ui.row(b) {
+                    if matches!(a, PowerAction::Restart | PowerAction::Shutdown) {
+                        self.armed = Some(a);
+                    } else {
+                        ui.act(Act::Power(a));
+                        self.power_open = false;
+                        ui.close_flyout = true;
+                    }
+                }
+                let tw = w - 34.0;
+                ui.glyph(g, 13.0, ui.at(b, 10.0, 14.0) + 7.0, y + 19.0, if a == PowerAction::Shutdown { RED } else { cx.theme.text });
+                ui.label(cx.t(label), 12.0, 400, ui.at(b, 30.0, tw), tw, y + 19.0, Align::Start, cx.theme.text);
+            }
+            y += 46.0;
+        }
+        if self.profiles_open {
+            y = self.profiles_row(ui, r, y);
+        }
+        // The options: two columns of rows like the Tauri menu, a glassy switch (or a chevron) at the end of each.
+        let ethernet = cx.data.sample().is_some_and(|s| text(s, "networkType") == "ethernet");
+        let st = &cx.settings;
+        let opts: [(char, &str, Opt); 8] = [
+            (if ethernet { glyph::ETHERNET } else { glyph::WIFI }, if ethernet { "sysmenu.ethernet" } else { "sysmenu.wifi" }, if ethernet { Opt::Link("ms-settings:network-ethernet") } else { Opt::Radio(0) }),
+            (glyph::BLUETOOTH, "sysmenu.bluetooth", Opt::Radio(1)),
+            (glyph::SUN, "sysmenu.clear", Opt::Flag("clear", st.clear_mode)),
+            (glyph::MUSIC, "sysmenu.ambiance", Opt::Flag("ambiance", st.music_ambiance)),
+            (glyph::BELL_OFF, "sysmenu.dnd", Opt::Flag("dnd", st.do_not_disturb)),
+            ('', "sysmenu.bulge", Opt::Flag("bulge", st.glass_bulge)),
+            ('', "sysmenu.captureVisible", Opt::Flag("capture", st.capture_visible)),
+            (glyph::SETTINGS, "sysmenu.windowsSettings", Opt::Link("ms-settings:")),
+        ];
+        let w = (r[2] - 6.0) / 2.0;
+        for (k, (g, key, opt)) in opts.into_iter().enumerate() {
+            let b = [ui.at(r, (k % 2) as f32 * (w + 6.0), w), y + (k / 2) as f32 * (OPT_H + 6.0), w, OPT_H];
+            let cy = b[1] + OPT_H / 2.0;
+            let on = match opt {
+                Opt::Radio(i) => self.radio(cx, i) == Some(true),
+                Opt::Flag(_, v) => v,
+                Opt::Link(_) => false,
+            };
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [1.0, 1.0, 1.0, 0.05]).radius(12.0).border(1.0, [1.0, 1.0, 1.0, 0.07]));
+            if ui.hovered(b) {
+                ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [1.0, 1.0, 1.0, 0.04]).radius(12.0));
+            }
+            ui.glyph(g, 14.0, ui.at(b, 12.0, 16.0) + 8.0, cy, if on { cx.theme.accent } else { cx.theme.muted });
+            let more = matches!(opt, Opt::Radio(_));
+            let tw = w - 40.0 - 48.0 - if more { 26.0 } else { 0.0 };
+            ui.label(cx.t(key), 12.0, 500, ui.at(b, 36.0, tw), tw, cy, Align::Start, cx.theme.text);
+            let end = ui.at(b, w - 48.0, 36.0);
+            let mut hit = false;
+            match opt {
+                Opt::Link(_) => ui.glyph(if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 11.0, end + 26.0, cy, cx.theme.muted),
+                _ => hit = ui.glass_toggle(end, cy, on),
+            }
+            if let Opt::Radio(i) = opt {
+                let m = [ui.at(b, w - 48.0 - 28.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
+                if ui.icon_button(m, '', 12.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
+                    self.radio_list = if self.radio_list == Some(i) { None } else { Some(i) };
+                    continue;
+                }
+            }
+            if hit || ui.clicked(b) {
+                match opt {
+                    Opt::Radio(i) => {
+                        if let Some(v) = self.radio(cx, i) {
+                            self.held[i] = Some((!v, Instant::now()));
+                            ui.act(Act::Radio(RADIOS[i], !v));
+                        }
+                    }
+                    Opt::Flag("dnd", v) => ui.act(Act::Dnd(!v)),
+                    Opt::Flag(n, v) => ui.act(Act::Flag(n, !v)),
+                    Opt::Link(t) => {
+                        ui.act(Act::Open(t.into()));
+                        ui.close_flyout = true;
+                    }
+                }
+            }
+        }
+        y += 4.0 * (OPT_H + 6.0) + 8.0;
+        // The footer band: the account at the start, Lucent settings and power at the end.
+        let h = 52.0;
+        let band = [r[0] - 12.0, y, r[2] + 24.0, h];
+        ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], [0.0, 0.0, 0.0, 0.2]).radius(14.0));
+        ui.quad(lucent_render::Quad::new(band[0] + 14.0, band[1], band[2] - 28.0, 1.0, [1.0, 1.0, 1.0, 0.08]));
+        let cy = y + h / 2.0;
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let aw = (ui.measure(&user, 13.0, 500) + 52.0).min(r[2] / 2.0);
+        let acc = [ui.at(r, 0.0, aw), cy - crate::widgets::ls(18.0), aw, 36.0];
+        ui.row(acc);
+        if ui.clicked(acc) {
+            ui.act(Act::Open("ms-settings:yourinfo".into()));
+            ui.close_flyout = true;
+        }
+        let ax = ui.at(acc, 6.0, 28.0);
+        ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, [1.0, 1.0, 1.0, 0.92]).radius(14.0));
+        ui.glyph('', 13.0, ax + 14.0, cy, [0.1, 0.1, 0.12, 1.0]);
+        ui.label(&user, 13.0, 500, ui.at(acc, 42.0, aw - 48.0), aw - 48.0, cy, Align::Start, cx.theme.text);
+        let p = [ui.at(r, r[2] - QUICK, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
+        let lit = (self.power_open || self.armed.is_some()).then_some(cx.theme.card_hover);
+        if ui.icon_button(p, glyph::POWER, 15.0, cx.theme.text, lit) {
+            self.power_open = !self.power_open;
+            self.armed = None;
+        }
+        let s = [ui.at(r, r[2] - 2.0 * QUICK - 4.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
+        if ui.icon_button(s, '', 15.0, cx.theme.text, None) {
+            ui.act(Act::LucentSettings);
+            ui.close_flyout = true;
+        }
+        // Discord: the Lucent server (every wallpaper from the video).
+        let d = [ui.at(r, r[2] - 3.0 * QUICK - 8.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
+        if ui.icon_button(d, ' ', 1.0, cx.theme.text, None) {
+            ui.act(Act::Open(crate::settings::DISCORD_URL.into()));
+            ui.close_flyout = true;
+        }
+        let k = 18.0;
+        ui.app_icon(crate::settings::DISCORD_ICON, [d[0] + (d[2] - k) / 2.0, d[1] + (d[3] - k) / 2.0, k, k]);
+        let s = d;
+        // The active profile (or « Profils »): opens the profiles row above the options.
+        let label = cx.data.get("profiles").get("active").and_then(Value::as_str).map(str::to_string);
+        let label = label.unwrap_or_else(|| super::folder::s(cx.lang, "Profils", "Profiles").to_string());
+        let end = if cx.rtl { s[0] + s[2] + 6.0 } else { s[0] - 6.0 };
+        let (pb, go) = ui.pill_button(end, cy, &label, 12.0, !cx.rtl);
+        if self.profiles_open {
+            ui.quad(lucent_render::Quad::new(pb[0], pb[1], pb[2], pb[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(cx.theme.accent, 0.8)));
+        }
+        if go {
+            self.profiles_open = !self.profiles_open;
+            self.profile_bar = None;
+            self.profile_renaming = None;
+            ui.act(Act::LoadProfiles);
+        }
+        // An update found by the background check: a small green « Install and restart » before the profile pill.
+        if matches!(text(cx.data.get("update"), "state"), "available" | "failed") {
+            let end = if cx.rtl { pb[0] + pb[2] + 6.0 } else { pb[0] - 6.0 };
+            let label = tr(cx.lang, Text::UpdateInstall);
+            let (ub, go) = ui.pill_button(end, cy, label, 11.0, !cx.rtl);
+            ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(1.0, [0.2, 0.78, 0.35, 0.9]));
+            if go {
+                ui.act(Act::UpdateNow);
+                ui.close_flyout = true;
+            }
+        }
+        y + h - top
+    }
+}
+
+/// A folder's icon: a frosted rounded square with its first four apps in a 2 x 2 grid.
+fn folder_icon(ui: &mut Ui, g: &Group, f: [f32; 4]) {
+    ui.quad(lucent_render::Quad::new(f[0], f[1], f[2], f[3], [1.0, 1.0, 1.0, 0.14]).radius(f[2] * 0.3).border(1.0, [1.0, 1.0, 1.0, 0.12]));
+    let pad = f[2] * 0.12;
+    let gap = f[2] * 0.07;
+    let s = (f[2] - 2.0 * pad - gap) / 2.0;
+    for (k, a) in g.apps.iter().take(4).enumerate() {
+        let x = f[0] + pad + (k % 2) as f32 * (s + gap);
+        let y = f[1] + pad + (k / 2) as f32 * (s + gap);
+        ui.app_icon(&a.icon, [x, y, s, s]);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Opt {
+    Radio(usize),
+    Flag(&'static str, bool),
+    Link(&'static str),
+}
+
+/// An option row's height.
+const OPT_H: f32 = 40.0;
+
+impl DockWidget for StartMenu {
+    fn width(&mut self, _cx: &Cx, _m: &mut dyn crate::dock::Measure, _span: Span, _size: &crate::ui::theme::Size) -> f32 {
+        0.0
+    }
+
+    fn tile(&mut self, _ui: &mut Ui, _r: [f32; 4], _span: Span) {}
+
+    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
+        Some(WIDTH)
+    }
+
+    fn opened(&mut self, acts: &mut Vec<Act>) {
+        *self = StartMenu { held: self.held, groups: std::mem::take(&mut self.groups), raw: self.raw.take(), order: std::mem::take(&mut self.order), order_raw: self.order_raw.take(), ..StartMenu::default() };
+        acts.push(Act::AllApps);
+        acts.push(Act::LoadNote(NOTE.into()));
+        acts.push(Act::LoadNote(ORDER_NOTE.into()));
+        acts.push(Act::LoadProfiles);
+    }
+
+    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        self.sync(ui.cx);
+        self.keys(ui);
+        let cx = ui.cx;
+        let mut y = r[1];
+        // Search: a pill with its magnifier, no focus ring (the menu always has the keyboard).
+        ui.quad(lucent_render::Quad::new(r[0], y, r[2], SEARCH_H, cx.theme.track).radius(SEARCH_H / 2.0));
+        ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, cx.theme.muted);
+        ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() { Some(&mut self.caret) } else { None }, 14.0);
+        y += SEARCH_H + 16.0;
+        let (cmds, grid, searching) = self.results(cx);
+        y += self.header(ui, r, y, searching) + 6.0;
+        if self.all_apps && !searching {
+            y += self.all_list(ui, r, y);
+        } else {
+            let pick = self.pick(cx, &cmds, &grid);
+            let mut clicked = None;
+            for (i, cmd) in cmds.iter().enumerate() {
+                if self.cmds.draw_item(ui, cmd, [r[0], y + i as f32 * CMD_H, r[2], CMD_H - 2.0], pick == Some(i)) {
+                    clicked = Some(i);
+                }
+            }
+            if let Some(i) = clicked {
+                self.select(i);
+                self.run_command(ui, &cmds[i]);
+            }
+            // The commands take whole lines of the grid: the menu keeps its height.
+            let taken = cmds.len().div_ceil(2) as f32 * CELL_H;
+            y += taken;
+            let area = ROWS as f32 * CELL_H - taken;
+            if grid.is_empty() && cmds.is_empty() {
+                let msg = if !searching {
+                    cx.t("sysmenu.noPins")
+                } else if text(cx.data.get("search"), "query") == self.query {
+                    cx.t("search.noResults")
+                } else {
+                    ""
+                };
+                ui.wrapped(msg, 12.0, 400, r[0] + 40.0, r[2] - 80.0, y + area / 2.0 - 16.0, 16.0, cx.theme.muted);
+            }
+            let cell = pick.and_then(|i| i.checked_sub(cmds.len()));
+            let cw = r[2] / COLS as f32;
+            let slot = |ui: &Ui, k: usize| [ui.at(r, (k % COLS) as f32 * cw, cw), y + (k / COLS) as f32 * CELL_H, cw - 4.0, CELL_H - 4.0];
+            // Folder open / close progress.
+            if self.fold.is_some() {
+                let now = Instant::now();
+                let dt = self.fold_at.map_or(0.0, |t| (now - t).as_secs_f32().min(0.05));
+                self.fold_at = Some(now);
+                let step = dt / FOLD_S;
+                self.fold_t = if self.fold_open { (self.fold_t + step).min(1.0) } else { (self.fold_t - step).max(0.0) };
+                if self.fold_t <= 0.0 && !self.fold_open {
+                    self.fold = None;
+                } else if (self.fold_open && self.fold_t < 1.0) || !self.fold_open {
+                    ui.moving = true;
+                }
+            }
+            let t = if self.fold.is_some() { self.fold_t } else { 0.0 };
+            let live = self.drag.as_ref().is_some_and(|d| d.live) && t < 0.5;
+            // While dragging: the grid without the dragged item (base), shown with it at its insertion slot.
+            let groups = self.groups.clone();
+            let dkey = self.drag.as_ref().map(|d| match (&d.app, &d.item) {
+                (Some(a), _) => format!("app:{}", a.target.to_lowercase()),
+                (None, it) => key(it, &groups),
+            });
+            let base: Vec<Item> = grid.iter().filter(|it| Some(key(it, &groups)) != dkey).cloned().collect();
+            if live {
+                let d = self.drag.as_mut().expect("live drag");
+                if d.ins.is_none() && d.from.is_none() {
+                    d.ins = grid.iter().position(|it| Some(key(it, &groups)) == dkey);
+                }
+            }
+            let shown_of = |d: &Option<Drag>| -> Vec<Item> {
+                match d.as_ref().filter(|_| live).and_then(|d| d.ins.map(|i| (i, d))) {
+                    Some((i, d)) => {
+                        let mut v = base.clone();
+                        let it = match &d.app {
+                            Some(a) => Item::App(a.clone(), None),
+                            None => d.item.clone(),
+                        };
+                        v.insert(i.min(v.len()), it);
+                        v.truncate(COLS * ROWS);
+                        v
+                    }
+                    None if live => base.clone(),
+                    None => grid.clone(),
+                }
+            };
+            let mut shown = shown_of(&self.drag);
+            // The cursor over a slot: its centre joins (an app onto an app or folder), its sides move the dragged
+            // item before / after that one.
+            if live {
+                let c = ui.input.cursor;
+                if let Some(k) = (0..shown.len()).find(|&k| inside(slot(ui, k), c)) {
+                    let b = slot(ui, k);
+                    let it = shown[k].clone();
+                    let d = self.drag.as_mut().expect("live drag");
+                    let is_self = Some(key(&it, &groups)) == dkey;
+                    let centre = (c.0 - (b[0] + b[2] / 2.0)).abs() < b[2] * 0.22;
+                    d.merge = None;
+                    if !is_self {
+                        if centre && d.app.is_some() {
+                            d.merge = Some(it.clone());
+                        } else if let Some(j) = base.iter().position(|x| key(x, &groups) == key(&it, &groups)) {
+                            let after = (c.0 > b[0] + b[2] / 2.0) != ui.cx.rtl;
+                            d.ins = Some(if after { j + 1 } else { j });
+                        }
+                    }
+                } else if let Some(d) = self.drag.as_mut() {
+                    d.merge = None;
+                }
+                shown = shown_of(&self.drag);
+            }
+            // Cells glide to their slots.
+            let now = Instant::now();
+            let dt = self.pos_at.map_or(0.0, |p| (now - p).as_secs_f32().min(0.05));
+            self.pos_at = Some(now);
+            let k_ease = 1.0 - (-dt * 16.0).exp();
+            let mut rects = Vec::with_capacity(shown.len());
+            for (k, it) in shown.iter().enumerate() {
+                let b = slot(ui, k);
+                let p = self.pos.entry(key(it, &groups)).or_insert([b[0], b[1]]);
+                p[0] += (b[0] - p[0]) * k_ease;
+                p[1] += (b[1] - p[1]) * k_ease;
+                if (b[0] - p[0]).abs() > 0.3 || (b[1] - p[1]).abs() > 0.3 {
+                    ui.moving = true;
+                } else {
+                    *p = [b[0], b[1]];
+                }
+                rects.push([p[0], p[1], b[2], b[3]]);
+            }
+            self.pos.retain(|k, _| shown.iter().any(|it| key(it, &groups) == *k));
+            let grid = shown.clone();
+            let merge_rect = self.drag.as_ref().and_then(|d| d.merge.as_ref()).and_then(|m| grid.iter().position(|it| it == m)).map(|k| rects[k]);
+            // The grid fades out under an opening folder (labels draw over quads, so it is not drawn once open).
+            if t < 0.999 {
+                let saved = ui.alpha;
+                let enabled = ui.enabled;
+                ui.alpha = saved * (1.0 - t);
+                ui.enabled = enabled && t == 0.0;
+                let target = if live {
+                    merge_rect
+                } else {
+                    rects.iter().copied().find(|b| ui.hovered(*b)).or_else(|| cell.filter(|_| searching).and_then(|c| rects.get(c).copied()))
+                };
+                let mut glow = std::mem::take(&mut self.glow);
+                glow.draw(ui, target);
+                self.glow = glow;
+                for (item, b) in grid.iter().zip(&rects) {
+                    // The dragged item's own slot stays empty: it rides under the cursor.
+                    if live && Some(key(item, &groups)) == dkey {
+                        continue;
+                    }
+                    self.cell(ui, item, *b);
+                }
+                ui.alpha = saved;
+                ui.enabled = enabled;
+            }
+            let panel = self.folder_panel(ui, [r[0], y, r[2], area], t);
+            // Dragging an app out of the open folder closes it, so the grid shows again.
+            if live && self.fold_open && panel.is_some_and(|p| !inside(p, ui.input.cursor)) {
+                self.close_folder(ui);
+            }
+            self.drag_step(ui, &shown);
+            y += area;
+        }
+        y += 14.0;
+        y += self.footer(ui, r, y);
+        y - r[1]
+    }
+
+    fn needs(&self, open: bool) -> Vec<Need> {
+        match (open, self.radio_list) {
+            (false, _) => Vec::new(),
+            (true, Some(0)) => vec![Need::Telemetry, Need::AppIndex, Need::Wifi],
+            (true, Some(_)) => vec![Need::Telemetry, Need::AppIndex, Need::Bluetooth],
+            (true, None) => vec![Need::Telemetry, Need::AppIndex],
+        }
+    }
+
+    fn wants_focus(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_resets_everything_but_the_held_radios() {
+        let mut m = StartMenu { query: "x".into(), all_apps: true, power_open: true, armed: Some(PowerAction::Restart), ..Default::default() };
+        m.held[0] = Some((true, Instant::now()));
+        let mut acts = Vec::new();
+        m.opened(&mut acts);
+        assert!(m.query.is_empty() && !m.all_apps && !m.power_open && m.armed.is_none());
+        assert!(m.held[0].is_some());
+        assert_eq!(acts, [Act::AllApps, Act::LoadNote(NOTE.into()), Act::LoadNote(ORDER_NOTE.into()), Act::LoadProfiles]);
+    }
+
+    #[test]
+    fn enter_runs_the_command_said_but_never_steals_an_app() {
+        let app = |n: &str| Item::App(App { name: n.into(), target: n.into(), icon: n.into() }, None);
+        let cmds = |q: &str| super::super::answer::answers(q, false, chrono::Utc::now(), None).into_iter().map(search::Item::Answer).collect::<Vec<_>>();
+        let pick = |q: &str, apps: &[Item]| default_pick(q, true, &cmds(q), apps);
+        // A setting or a sum beats a loose app match.
+        assert_eq!(pick("theme cobalt", &[app("Themes")]), Some(0));
+        assert_eq!(pick("12*3", &[]), Some(0));
+        // « obsidian » is a theme and « power » a settings page: the apps they name win.
+        assert_eq!(pick("obsidian", &[app("Obsidian")]), Some(cmds("obsidian").len()));
+        assert_eq!(pick("powerpoint", &[app("PowerPoint")]), Some(cmds("powerpoint").len()));
+        assert!(!cmds("obsidian").is_empty() && !cmds("powerpoint").is_empty());
+        // Nothing runs before the results for this query arrived.
+        assert_eq!(default_pick("obsidian", false, &cmds("obsidian"), &[]), None);
+    }
+
+    #[test]
+    fn a_search_hit_launches_its_own_path() {
+        let h = serde_json::json!({ "name": "Notepad", "path": "C:\\x\\Notepad.lnk", "kind": "shortcut" });
+        assert_eq!(hit(&h), App { name: "Notepad".into(), target: "C:\\x\\Notepad.lnk".into(), icon: "C:\\x\\Notepad.lnk".into() });
+    }
+
+    #[test]
+    fn dropping_apps_makes_fills_and_empties_folders() {
+        let a = |n: &str| App { name: n.into(), target: n.into(), icon: n.into() };
+        let g = regroup(Vec::new(), &a("b"), None, None, Some(&a("a")), "F");
+        assert_eq!(g, [Group { name: "F".into(), apps: vec![a("a"), a("b")], id: 1 }]);
+        let g = regroup(g, &a("c"), None, Some(0), None, "F");
+        assert_eq!(g[0].apps.len(), 3);
+        let g = regroup(g, &a("c"), Some(0), None, None, "F");
+        let g = regroup(g, &a("b"), Some(0), None, None, "F");
+        let g = regroup(g, &a("a"), Some(0), None, None, "F");
+        assert!(g.is_empty());
+    }
+    #[test]
+    fn the_saved_order_sorts_the_grid_and_keeps_items_past_it() {
+        let a = |n: &str| Item::App(App { name: n.into(), target: n.into(), icon: n.into() }, None);
+        let order = vec!["app:c".to_string(), "app:a".to_string()];
+        assert_eq!(ordered(vec![a("a"), a("b"), a("c")], &order, &[]), [a("c"), a("a"), a("b")]);
+        let old = vec!["app:x".to_string(), "app:a".to_string()];
+        assert_eq!(new_order(&["app:a".into(), "app:b".into()], &old), ["app:a", "app:b", "app:x"]);
+    }
+}

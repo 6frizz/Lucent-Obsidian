@@ -1,0 +1,3862 @@
+//! lucent-obsidian: the Lucent dock without a WebView. Step 2a: Start button, pinned + running apps, hover
+//! magnification, click / drag / context menu, native text, right-to-left mirroring. Step 2b: a dock on every monitor,
+//! fullscreen hide and auto-hide, window preview cards, the GPU genie, single instance, the emergency hotkey and
+//! (opt-in) the Windows taskbar hidden with crash-proof restore.
+//!
+//! Event-driven (`ControlFlow::Wait`); a dock draws a frame only when
+//!   * DXGI publishes a new desktop frame behind its pill (`glass:frame` through the core's EventSink),
+//!   * the cursor moves over it, or a spring (magnification, layout, droplet, luminance, slide) is still settling,
+//!   * the app list or an icon changes, an animated Start picture reaches its next frame, a hover delay ends,
+//!   * its window is resized, changes monitor or DPI.
+//! Otherwise nothing is submitted to the GPU. Step 3a: the widgets of the stored layout (`widgets`), fed by the
+//! core's push events and a demand-driven poller; a frame whose scene is identical to the last one is not presented.
+//!
+//! Usage: `lucent-obsidian [--monitor <index>] [--keep-taskbar] [--frost <0..1>] [--theme <id>] [--lang <code>]
+//! [--snapshot] [--test-pill] [--cpu-genie]`
+//! (`--monitor 0` = only the primary, then the others left to right; without it, one dock per monitor when
+//! « Dock sur tous les écrans » is on; Lucent's taskbar mode (hidden by default) applies unless `--keep-taskbar`;
+//! `--snapshot` = « Visible dans les captures »; `--test-pill` = a flat orange capsule and no capture;
+//! `--cpu-genie` = the layered-window genie instead of the GPU one). Everything else comes from Lucent's own
+//! settings in `%APPDATA%\lucent\lucent.db`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod automations;
+mod diag;
+mod dock;
+mod floating;
+mod genie_gpu;
+mod motion;
+mod a11y;
+mod hover;
+mod island;
+mod pinned;
+
+/// `kv` key of the media widget floating as the LiveIsland (its layout item; empty = closed).
+const KV_ISLAND: &str = "island_widget";
+mod overlay;
+mod panel;
+mod picker;
+mod settings;
+mod wizard;
+mod shell;
+mod switcher;
+mod toast;
+mod ui;
+mod update;
+mod widgets;
+mod watch;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lucent_core::events::{EventSink, Sink};
+use lucent_core::host::{HostRef, SimpleHost};
+use lucent_core::providers::api_poller;
+use lucent_core::win32::{app_search, audio, clipboard, media_smtc, screen_time, telemetry};
+use lucent_core::graphics::{self, dxgi_capture};
+use lucent_core::i18n::{self, Lang};
+use lucent_core::storage::db::Db;
+use lucent_core::storage::media;
+use lucent_core::storage::settings::Settings;
+use lucent_core::win32::apps_enum::{self, AppEntry};
+use lucent_core::win32::dock::{AutoHideEffect, DockEdge, MonitorRect, monitor_rect_of, set_overlays_hidden};
+use lucent_core::win32::file_drag::{self, Dropped};
+use lucent_core::win32::{genie, sentinel, set_last_external_foreground, win_key, window_previews};
+use lucent_render::{GlassDraw, GlassRenderer, Gpu, Look, bright_diffusion, frost_preset};
+use parking_lot::Mutex;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
+use winit::platform::windows::{MonitorHandleExtWindows, WindowAttributesExtWindows};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Window, WindowId, WindowLevel};
+
+use dock::{Button, Command, Dock, PAD};
+use ui::icons::Media;
+use ui::theme::Body;
+use widgets::act::{Poller, Runner};
+use widgets::ui::KeyIn;
+use widgets::{Act, Need};
+
+/// Eased-luminance time constant (s), as `LUM_TAU` in LiquidGlassCanvas.
+const LUM_TAU: f32 = 0.35;
+/// Cursor polling: fast while it is near the dock (or a menu is open), slow otherwise.
+/// Room above and below the capsule for the music's swell (CSS px).
+const WAVE_REACH: f32 = 70.0;
+const POLL_NEAR: Duration = Duration::from_millis(8);
+const POLL_FAR: Duration = Duration::from_millis(100);
+/// How close (physical px) the cursor must come to the window for fast polling.
+const NEAR_PX: i32 = 48;
+/// App list refresh (the Tauri dock polls every 1.5 s, plus a refresh after each foreground change it hears of).
+const APPS_POLL: Duration = Duration::from_millis(1000);
+/// The Start picture is decoded at most this tall (px): crisp on a 58 px bar at 200 %.
+const MEDIA_MAX_H: u32 = 128;
+/// Room the widget drop may travel above / below the capsule (CSS px; inside the window's `TOP` band).
+const MELT_REACH: f32 = dock::DROP_REACH;
+/// The Settings window's live-glass capture slot (`glass:frame` target).
+const SETTINGS_GLASS: &str = "settings";
+/// The primary dock's window label: the one that drives the main capture (extra docks are `dock-1`, `dock-2`…).
+const MAIN: &str = "dock";
+
+#[derive(Debug)]
+enum UserEvent {
+    /// DXGI published a new frame behind the pill of the dock with that label.
+    Frame(String),
+    /// The cursor moved near dock `0` (screen physical px).
+    Cursor(usize, i32, i32),
+    /// Escape or a click in another window while a menu of dock `0` is open.
+    Dismiss(usize),
+    Apps(Vec<AppEntry>),
+    /// An icon decoded (None: no icon for that key).
+    Icon(String, Option<Vec<Vec<u8>>>),
+    /// A widget picture decoded: mips and the box its image covers.
+    Picture(String, Option<(Vec<Vec<u8>>, [f32; 4])>),
+    /// Every frame of an animated widget picture (GIF), with its display time.
+    PictureFrames(String, Vec<(Vec<Vec<u8>>, Duration)>),
+    /// The playing cover's palette (`ambient:<hash>` key), for « Ambiance Musique ».
+    Ambient(String, Option<[[f32; 3]; 3]>),
+    Shell(shell::Event),
+    Watch(watch::Event),
+    /// A core event or a poll result for the widgets (`audio:state`, `telemetry:sample`, `usb`…).
+    Data(String, serde_json::Value),
+    /// Files dropped from Explorer on a dock window: HWND, client point (physical px), paths.
+    Drop(isize, i32, i32, Dropped),
+    /// A drag over a dock window (client physical px), None once it left.
+    DragHover(isize, Option<(i32, i32)>),
+    /// A lone Windows key press the helper process took (its number, answered through `win_key::answered`).
+    WinKey(u64),
+    /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
+    AltTab(win_key::AltKey, Option<Vec<switcher::Win>>, Instant),
+}
+
+impl From<shell::Event> for UserEvent {
+    fn from(e: shell::Event) -> Self {
+        UserEvent::Shell(e)
+    }
+}
+
+impl From<watch::Event> for UserEvent {
+    fn from(e: watch::Event) -> Self {
+        UserEvent::Watch(e)
+    }
+}
+
+/// Core events -> winit user events (the Windows proxy is Send, not Sync, hence the lock).
+struct ProxySink(Mutex<EventLoopProxy<UserEvent>>);
+
+impl EventSink for ProxySink {
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.0.lock().send_event(UserEvent::Data(event.to_string(), payload));
+    }
+    fn emit_to(&self, target: &str, event: &str, _: serde_json::Value) {
+        if event == "glass:frame" {
+            let _ = self.0.lock().send_event(UserEvent::Frame(target.to_string()));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Options {
+    monitor: Option<usize>,
+    hide_taskbar: bool,
+    frost: Option<f64>,
+    theme: Option<String>,
+    lang: Option<String>,
+    snapshot: bool,
+    test_pill: bool,
+    cpu_genie: bool,
+    /// Live check of the toast overlay: four sample toasts once the dock shows.
+    demo_toasts: bool,
+    /// Live check of the widget picker: open it once the dock shows.
+    open_picker: bool,
+    /// `--open-settings [tab]`: Settings once the dock shows.
+    open_settings: Option<settings::Tab>,
+    /// `--setup-wizard`, or a profile that never finished it: the guide once the dock shows.
+    setup_wizard: bool,
+}
+
+fn parse_args() -> Result<Options, String> {
+    // Lucent replaces the taskbar: it hides it unless told not to (live checks, benchmarks).
+    let mut o = Options { hide_taskbar: true, ..Options::default() };
+    let mut args = std::env::args().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--monitor" => o.monitor = Some(value("--monitor")?.parse().map_err(|_| "--monitor <index>")?),
+            "--hide-taskbar" => o.hide_taskbar = true,
+            "--keep-taskbar" => o.hide_taskbar = false,
+            "--frost" => o.frost = Some(value("--frost")?.parse().map_err(|_| "--frost <0..1>")?),
+            "--theme" => o.theme = Some(value("--theme")?),
+            "--lang" => o.lang = Some(value("--lang")?),
+            "--snapshot" => o.snapshot = true,
+            "--test-pill" => o.test_pill = true,
+            "--cpu-genie" => o.cpu_genie = true,
+            "--demo-toasts" => o.demo_toasts = true,
+            "--open-picker" => o.open_picker = true,
+            "--setup-wizard" => o.setup_wizard = true,
+            "--open-settings" => {
+                let tab = args.peek().and_then(|a| settings::Tab::parse(a));
+                if tab.is_some() {
+                    args.next();
+                }
+                o.open_settings = Some(tab.unwrap_or(settings::Tab::General));
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(o)
+}
+
+/// Primary first, then the others from left to right.
+fn ordered_monitors(event_loop: &ActiveEventLoop) -> Vec<MonitorHandle> {
+    let primary = event_loop.primary_monitor();
+    let mut others: Vec<MonitorHandle> = event_loop.available_monitors().filter(|m| Some(m) != primary.as_ref()).collect();
+    others.sort_by_key(|m| m.position().x);
+    primary.into_iter().chain(others).collect()
+}
+
+fn hmonitor(m: &MonitorHandle) -> HMONITOR {
+    HMONITOR(m.hmonitor() as *mut core::ffi::c_void)
+}
+
+/// What the cursor thread needs: the window rect and the interactive shapes (screen physical px).
+#[derive(Default)]
+struct Shape {
+    pill: [f32; 4],
+    radius: f32,
+    /// Open menu / widget flyout cards.
+    popups: Vec<[f32; 4]>,
+}
+
+impl Shape {
+    fn contains(&self, p: (i32, i32)) -> bool {
+        let p = (p.0 as f32, p.1 as f32);
+        self.popups.iter().any(|&m| ui::menu::inside(m, p)) || dock::in_capsule(self.pill, self.radius, p)
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    window: [AtomicI32; 4],
+    shape: Mutex<Shape>,
+    menu_open: AtomicBool,
+    /// The dock has the keyboard (a focus-taking flyout): Escape reaches it as a key, the poll leaves it alone.
+    keyboard: AtomicBool,
+    /// Cleared when the dock is dropped (monitor change): its cursor thread ends.
+    gone: AtomicBool,
+}
+
+impl Shared {
+    fn set_window(&self, r: RECT) {
+        for (slot, v) in self.window.iter().zip([r.left, r.top, r.right, r.bottom]) {
+            slot.store(v, Ordering::Relaxed);
+        }
+    }
+    fn window(&self) -> RECT {
+        let [l, t, r, b] = [0, 1, 2, 3].map(|i| self.window[i].load(Ordering::Relaxed));
+        RECT { left: l, top: t, right: r, bottom: b }
+    }
+}
+
+fn key_down(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
+}
+
+/// Polls the cursor for dock `index` (no hook): every 100 ms while it is away, every 8 ms near the dock or while a
+/// menu is open, and only sends positions while near (plus the one that leaves). A resting cursor sends nothing.
+/// While a menu is open it also watches Escape and presses outside Lucent: the dock never takes the keyboard focus
+/// (WS_EX_NOACTIVATE), and a press on another window never reaches it.
+fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: Arc<Shared>) {
+    let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).spawn(move || {
+        let mut last = (i32::MIN, i32::MIN);
+        let (mut was_near, mut was_down, mut was_esc) = (false, true, true);
+        while !shared.gone.load(Ordering::Relaxed) {
+            let r = shared.window();
+            let p = overlay::cursor();
+            let is_near = p.is_some_and(|p| r.right > r.left && p.0 >= r.left - NEAR_PX && p.0 < r.right + NEAR_PX && p.1 >= r.top - NEAR_PX && p.1 < r.bottom + NEAR_PX);
+            if let Some(p) = p {
+                if p != last && (is_near || was_near) {
+                    last = p;
+                    if proxy.send_event(UserEvent::Cursor(index, p.0, p.1)).is_err() {
+                        return;
+                    }
+                }
+            }
+            was_near = is_near;
+            let menu = shared.menu_open.load(Ordering::Relaxed);
+            let down = key_down(VK_LBUTTON.0) || key_down(VK_RBUTTON.0) || key_down(VK_MBUTTON.0);
+            let esc = key_down(VK_ESCAPE.0) && !shared.keyboard.load(Ordering::Relaxed);
+            if menu && ((esc && !was_esc) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p)))) {
+                let _ = proxy.send_event(UserEvent::Dismiss(index));
+            }
+            (was_down, was_esc) = (down, esc);
+            std::thread::sleep(if is_near || menu { POLL_NEAR } else { POLL_FAR });
+        }
+    });
+}
+
+/// The app list (`apps_enum::list_apps`, the same as the Tauri dock's), sent only when it changed. Also records the
+/// last foreground window outside Lucent, which decides whether a click focuses or minimizes.
+fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
+    let _ = std::thread::Builder::new().name("lucent-apps".into()).spawn(move || {
+        let own = unsafe { GetCurrentProcessId() };
+        let mut last = String::new();
+        loop {
+            note_foreground(own);
+            let list = apps_enum::list_apps();
+            let key = serde_json::to_string(&list).unwrap_or_default();
+            if key != last {
+                last = key;
+                if proxy.send_event(UserEvent::Apps(list)).is_err() {
+                    return;
+                }
+            }
+            match wake.recv_timeout(APPS_POLL) {
+                Err(RecvTimeoutError::Disconnected) => return,
+                // Woken by an action: give the window a moment to change state.
+                Ok(()) => std::thread::sleep(Duration::from_millis(150)),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    });
+}
+
+fn note_foreground(own_pid: u32) {
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.is_invalid() && apps_enum::window_pid(fg) != own_pid {
+        set_last_external_foreground(fg.0 as isize);
+    }
+}
+
+/// Decodes icons off the UI thread: lucent-core's PNG (disk cache or a fresh HICON / shell extraction) -> mips.
+fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    let _ = std::thread::Builder::new().name("lucent-icons".into()).spawn(move || {
+        for key in rx {
+            // Tray icons and clipboard thumbnails come as PNG data URLs: the key is the image itself.
+            let mips = if key.starts_with("brand:") {
+                widgets::brand::icon_mips(&key)
+            } else if let Some(name) = key.strip_prefix("lucide:") {
+                ui::icons::lucide_mips(name)
+            } else if let Some(theme) = key.strip_prefix("lucent:") {
+                widgets::brand::capsule_png(theme).and_then(ui::icons::icon_mips)
+            } else if let Some(path) = key.strip_prefix("file:") {
+                // An image or .ico read as is (Gaming Hub: Steam and Riot ship their game icons as files).
+                std::fs::read(path).ok().and_then(|b| ui::icons::icon_mips(&b))
+            } else if let Some(name) = key.strip_prefix("media:") {
+                ui::icons::picture_bytes(name).and_then(|b| ui::icons::icon_mips(&b))
+            } else if key.starts_with("settings:") {
+                settings::nav_png(&key).and_then(ui::icons::icon_mips)
+            } else if key.starts_with("metric:") {
+                widgets::system::metric_png(&key).and_then(ui::icons::icon_mips)
+            } else if key.starts_with("devices:") {
+                widgets::devices::glyph_png(&key).and_then(ui::icons::icon_mips)
+            } else if key.starts_with("picker:") {
+                picker::icon_png(&key).and_then(ui::icons::icon_mips)
+            } else {
+                let png = if key.starts_with("data:") { ui::icons::picture_bytes(&key) } else { apps_enum::icon_png(&key) };
+                png.and_then(|png| ui::icons::icon_mips(&png))
+            };
+            if proxy.send_event(UserEvent::Icon(key, mips)).is_err() {
+                return;
+            }
+        }
+    });
+    tx
+}
+
+/// Decodes widget pictures (album art, image frames) off the UI thread.
+fn start_picture_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<(String, String)> {
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    let _ = std::thread::Builder::new().name("lucent-pictures".into()).spawn(move || {
+        for (key, src) in rx {
+            if key.starts_with("ambient:") {
+                let pal = ui::icons::picture_bytes(&src).and_then(|b| ui::icons::cover_palette(&b));
+                if proxy.send_event(UserEvent::Ambient(key, pal)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let bytes = ui::icons::picture_bytes(&src);
+            let pic = bytes.as_deref().and_then(ui::icons::picture_mips);
+            if proxy.send_event(UserEvent::Picture(key.clone(), pic)).is_err() {
+                return;
+            }
+            if let Some(frames) = bytes.as_deref().and_then(ui::icons::picture_frames) {
+                if proxy.send_event(UserEvent::PictureFrames(key, frames)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    tx
+}
+
+/// Mean luminance (0..1, gamma-space Rec.709 weights like the WebGL readback) of the pill area of a BGRA frame,
+/// every 4th pixel each way. The WebGL version read the second blur level back from the GPU; the pixels are
+/// already in RAM here, so no readback.
+/// The playing cover as a small opaque BGRA frame for the glass to refract (shortcut: decoded on the UI thread at
+/// each track change, a few ms for a thumbnail; move it to the picture loader if covers grow large).
+fn cover_frame(src: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = ui::icons::picture_bytes(src)?;
+    let img = image::load_from_memory(&bytes).ok()?.resize_exact(128, 32, image::imageops::FilterType::Triangle).to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut px = img.into_raw();
+    for p in px.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    Some((w, h, px))
+}
+
+fn pill_luminance(bgra: &[u8], width: u32, inner: [u32; 4]) -> f32 {
+    let [x0, y0, w, h] = inner;
+    let (mut sum, mut n) = (0.0f32, 0u32);
+    for y in (y0..y0 + h).step_by(4) {
+        for x in (x0..x0 + w).step_by(4) {
+            let i = ((y * width + x) * 4) as usize;
+            if let Some(px) = bgra.get(i..i + 3) {
+                sum += 0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 { 0.0 } else { sum / n as f32 / 255.0 }
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Side effects off the UI thread (launching waits on the shell, closing posts, pins hit SQLite). `icon`: the dock
+/// icon's screen rect for an activation, which then runs the genie (None: Windows' own animation).
+fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
+    let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
+        let result = match &cmd {
+            Command::Launch(target) => apps_enum::launch(target),
+            Command::NewWindow(target) => apps_enum::launch_new_window(target),
+            Command::Activate(hwnd) => genie::activate_window(*hwnd, icon.filter(|_| !motion::reduced())),
+            Command::Focus(hwnd) => window_previews::focus(*hwnd),
+            Command::Close(hwnds) => hwnds.iter().map(|&h| apps_enum::close_window(h)).collect(),
+            Command::Kill(hwnds) => kill_windows(hwnds),
+            Command::Pin { target, name, icon_key } => {
+                let exe = apps_enum::target_exe(target);
+                Db::open()
+                    .map_err(|e| e.to_string())
+                    .and_then(|db| apps_enum::save_pins(&db, apps_enum::with_pin(apps_enum::pins(), target.clone(), name.clone(), icon_key.clone(), exe)))
+            }
+            Command::Uninstall(target, name) => {
+                widgets::act::uninstall(target.clone(), name.clone());
+                Ok(())
+            }
+            Command::Unpin(target) => Db::open().map_err(|e| e.to_string()).and_then(|db| apps_enum::save_pins(&db, apps_enum::without_pin(apps_enum::pins(), target))),
+            Command::SaveOrder(order) => Db::open().map_err(|e| e.to_string()).and_then(|db| {
+                // Re-read first: only `appOrder` changes, whatever else the Tauri app saved meanwhile.
+                let mut s = Settings::load(&db);
+                s.app_order = order.clone();
+                s.save(&db)
+            }),
+            Command::ShowDesktop => apps_enum::toggle_desktop(),
+            // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
+            Command::Start(_) => Ok(()),
+            Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
+            Command::Apply(_) | Command::RemoveWidget(_) | Command::FloatWidget(..) | Command::MoveWidget(..) | Command::PickStartPicture | Command::ResetStartPicture => Ok(()),
+            Command::PinStart { .. } | Command::UnpinStart(_) => Ok(()),
+            Command::PickFramePicture(_) | Command::PickAppIcon(_) | Command::ResetAppIcon(_) | Command::FloatPicture(_) | Command::FloatNew | Command::SaveNote(..) | Command::SetSpan(..) => Ok(()),
+        };
+        if let Err(e) = result {
+            eprintln!("lucent-obsidian: {cmd:?} failed: {e}");
+        }
+        let _ = wake.send(());
+    });
+}
+
+/// One dock: its window on one monitor, its renderer, its UI state.
+struct Bar {
+    /// `dock` (primary, main capture) or `dock-<n>` (extra capture of that label).
+    label: String,
+    monitor: MonitorHandle,
+    dock: Dock,
+    // Dropped before the window it presents to.
+    renderer: GlassRenderer,
+    window: Arc<Window>,
+    hwnd: HWND,
+    shared: Arc<Shared>,
+    window_rect: RECT,
+    monitor_rect: RECT,
+    scale: f64,
+    cursor: (i32, i32),
+    interactive: bool,
+    body: Body,
+    test_pill: bool,
+    /// Screen position of the last uploaded frame's top-left pixel (live capture).
+    origin: [i32; 2],
+    frame_size: (u32, u32),
+    capture_rect: Option<RECT>,
+    lum: f32,
+    lum_target: f32,
+    last_frame: Option<Instant>,
+    /// ShowWindow done (a hidden window's swapchain only ever reports Occluded).
+    shown: bool,
+    /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
+    full: bool,
+    auto_hidden: bool,
+    /// Shown over a fullscreen app for the Lucent menu (Windows key); hidden again once nothing holds it.
+    peek: bool,
+    /// Live DWM thumbnails registered for its preview card.
+    thumbs: Vec<(i64, [f32; 4])>,
+    /// A hover delay ends then: draw again.
+    wake_at: Option<Instant>,
+    /// Where the window sits (work area or whole monitor): a flyout grows the window inside it.
+    base: RECT,
+    /// WS_EX_NOACTIVATE is off for a keyboard flyout.
+    focused: bool,
+    /// Explorer drops are accepted (a File Shelf is on this dock).
+    accepts_files: bool,
+    /// The GPU side changed (capture, icon, picture, size): present even if the scene is the same.
+    dirty: bool,
+    /// Hash of the last presented scene.
+    last_scene: u64,
+    /// Theme whose stone is in the Start picture's texture (None: the user's picture, or none).
+    stone: Option<String>,
+}
+
+impl Drop for Bar {
+    fn drop(&mut self) {
+        self.shared.gone.store(true, Ordering::Relaxed);
+        if !self.thumbs.is_empty() {
+            let _ = window_previews::set_live(self.hwnd.0 as isize, self.scale, Vec::new());
+        }
+    }
+}
+
+impl Bar {
+    fn main(&self) -> bool {
+        self.label == MAIN
+    }
+
+    fn live(&self) -> bool {
+        self.body == Body::Live
+    }
+
+    fn visible(&self) -> bool {
+        (!self.full || self.peek) && !self.auto_hidden
+    }
+
+    fn redraw(&self) {
+        self.window.request_redraw();
+    }
+
+    /// Draw and present, whatever the scene (a texture or the window changed under it).
+    fn force(&mut self) {
+        self.dirty = true;
+        self.redraw();
+    }
+
+    /// Place the window on `base` (the monitor's work area, or the whole monitor while the taskbar is hidden).
+    fn layout(&mut self, base: RECT) {
+        self.scale = self.monitor.scale_factor();
+        self.base = base;
+        // A flyout may grow the window up to the top of its area.
+        let base_h = (base.bottom - base.top) as f32 / self.scale as f32;
+        self.dock.max_room = (base_h - (self.dock.window_height() - self.dock.room)).max(0.0);
+        let r = overlay::bar_rect(base, self.scale, self.dock.window_height() as f64, PAD as f64, self.dock.settings.edge_offset(), &self.dock.settings.position);
+        self.dock.placed = self.dock.settings.edge_offset() as f32;
+        self.window_rect = r;
+        self.shared.set_window(r);
+        overlay::place(self.hwnd, r);
+        let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+        self.renderer.resize(w, h);
+        self.dock.set_window(w as f32 / self.scale as f32, h as f32 / self.scale as f32);
+        self.capture_rect = None;
+        self.sync_capture();
+        self.force();
+    }
+
+    /// CSS px in the window -> screen physical px.
+    fn to_screen(&self, r: [f32; 4]) -> [f32; 4] {
+        let s = self.scale as f32;
+        [self.window_rect.left as f32 + (r[0] * s).round(), self.window_rect.top as f32 + (r[1] * s).round(), (r[2] * s).round(), (r[3] * s).round()]
+    }
+
+    fn rect_of(r: [f32; 4]) -> RECT {
+        RECT { left: r[0] as i32, top: r[1] as i32, right: (r[0] + r[2]) as i32, bottom: (r[1] + r[3]) as i32 }
+    }
+
+    fn cursor_local(&self) -> (f32, f32) {
+        let s = self.scale as f32;
+        ((self.cursor.0 - self.window_rect.left) as f32 / s, (self.cursor.1 - self.window_rect.top) as f32 / s)
+    }
+
+    /// Hit shapes for the cursor thread and the watcher, and click-through on / off for where the cursor is now.
+    fn sync_hit(&mut self, index: usize, watch: &watch::Watch) {
+        let (pill, radius, popups, card) = self.dock.shape();
+        let s = self.scale as f32;
+        self.shared.menu_open.store(!popups.is_empty(), Ordering::Relaxed);
+        let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card).map(|r| Self::rect_of(self.to_screen(r))).collect();
+        *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect() };
+        let hold = self.dock.holds();
+        watch.update(index, |d| (d.rects, d.hold, d.window, d.scale) = (rects, hold, self.window_rect, self.scale));
+        let interactive = self.visible() && (self.dock.holds_pointer() || self.dock.interactive_at(self.cursor_local()));
+        if interactive != self.interactive || overlay::is_click_through(self.hwnd) == interactive {
+            self.interactive = interactive;
+            overlay::set_click_through(self.hwnd, !interactive);
+        }
+    }
+
+    fn show(&mut self) {
+        if !self.shown {
+            self.shown = true;
+            overlay::show_no_activate(self.hwnd);
+        }
+        if self.main() && self.live() {
+            graphics::set_paused(false);
+        }
+        self.redraw();
+    }
+
+    fn hide(&mut self) {
+        self.shown = false;
+        overlay::hide(self.hwnd);
+        if self.main() && self.live() {
+            graphics::set_paused(true);
+        }
+        self.sync_thumbs();
+    }
+
+    /// Solid / pure themes and the frosted fallback: the glass refracts a flat frame of the surface colour.
+    fn upload_flat(&mut self) {
+        // Under the cover backdrop the frame is the cover itself, stretched over the capsule: the glass blurs and refracts
+        // it, and the bulge past the capsule shows the cover's own edges.
+        if self.dock.ambient.is_some() && !self.test_pill {
+            if let Some((w, h, bgra)) = self.dock.backdrop_thumb().and_then(|t| cover_frame(&t)) {
+                self.renderer.upload(w, h, &bgra);
+                self.frame_size = (w, h);
+                return;
+            }
+        }
+        let c = self.dock.theme.surface;
+        let px = |v: f32| ((v * c[3] + 0.25 * (1.0 - c[3])).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let flat: Vec<u8> = if self.test_pill { [0x30u8, 0x80, 0xF0, 0xFF] } else { [px(c[2]), px(c[1]), px(c[0]), 0xFF] }.repeat(32 * 16);
+        self.renderer.upload(32, 16, &flat);
+        self.frame_size = (32, 16);
+    }
+
+    fn on_frame(&mut self) {
+        let pill = Self::rect_of(self.to_screen(self.dock.screen_pill()));
+        let renderer = &mut self.renderer;
+        let read = |f: &graphics::FrameBuffer| {
+            renderer.upload(f.width, f.height, &f.bgra);
+            let x = (pill.left - f.origin[0]).clamp(0, f.width as i32) as u32;
+            let y = (pill.top - f.origin[1]).clamp(0, f.height as i32) as u32;
+            let inner = [x, y, ((pill.right - pill.left).max(0) as u32).min(f.width - x), ((pill.bottom - pill.top).max(0) as u32).min(f.height - y)];
+            (f.origin, (f.width, f.height), pill_luminance(&f.bgra, f.width, inner))
+        };
+        let got = if self.label == MAIN { dxgi_capture::with_latest(read) } else { dxgi_capture::with_extra(&self.label, read) };
+        if let Some((origin, size, lum)) = got {
+            // Live glass is excluded from screenshots: this line is the proof a dock gets its capture.
+            if cfg!(debug_assertions) && self.frame_size == (0, 0) {
+                eprintln!("lucent-obsidian: {} first frame {}x{}", self.label, size.0, size.1);
+            }
+            (self.origin, self.frame_size, self.lum_target) = (origin, size, lum);
+            // Shown (still empty, fully transparent) before the first draw.
+            if self.visible() {
+                self.show();
+            }
+            self.force();
+        }
+    }
+
+    fn look(&self) -> Look {
+        let d = &self.dock;
+        let t = &d.theme;
+        let mut frost = frost_preset(&t.id, d.settings.glass_frost_level as f32);
+        frost.refraction *= d.settings.glass_refraction as f32;
+        let mut frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, self.lum)).round() / 10.0);
+        let mut body = [0.0; 3];
+        if self.test_pill {
+            frost.pure = 1.0;
+            body = [0.94, 0.5, 0.19];
+        } else if self.body == Body::Pure {
+            frost.pure = 1.0;
+            body = [t.surface[0], t.surface[1], t.surface[2]];
+        }
+        // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
+        // bulge included, with no white veil / rim lifting it (Frost White's glass did).
+        if d.ambient.is_some() && d.backdrop_thumb().is_some() {
+            frost.pure = 0.0;
+            frost.tint = 0.0;
+            frost.rim *= 0.3;
+        }
+        // « Ambiance Musique » (the playing cover) wins over « Teinte du verre »; both colour the live glass only.
+        // shortcut: the palette switches at once, the webview eased it over ~0.6 s.
+        let tint = if self.live() { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
+        Look {
+            frost,
+            radius: d.radius(),
+            pad: PAD,
+            dpr: self.scale as f32,
+            lum: self.lum.max(0.0),
+            body,
+            bulge: if d.settings.glass_bulge && !crate::motion::reduced() { 1.0 } else { 0.0 },
+            edge_dir: if d.top() { -1.0 } else { 1.0 },
+            ambient: tint.unwrap_or([[1.0; 3]; 3]),
+            ambient_mix: if tint.is_some() { 1.0 } else { 0.0 },
+            tint_fill: if tint.is_some() { 1.0 } else { 0.0 },
+            // « Mode Clear »: no bar background, the items carry their own capsules (dock.rs).
+            opacity: if d.settings.clear_mode { 0.0 } else { d.opacity() },
+            hollow: t.id == "transparent",
+            blob: d.melt_shape(),
+            blob_ext: d.melt_ext(),
+            reach: if d.dropping() { MELT_REACH } else if d.beat > 0.0 { WAVE_REACH } else { 0.0 },
+        }
+    }
+
+    /// The capture follows where the capsule is heading (the wider of now / target, so a growing pill is covered).
+    /// Also called from `layout`: a live dock draws nothing before its first frame, so it must ask for one first.
+    fn sync_capture(&mut self) {
+        if !self.live() {
+            return;
+        }
+        let target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
+        if self.capture_rect != Some(target) {
+            self.capture_rect = Some(target);
+            if self.main() {
+                graphics::set_rect(target);
+            } else {
+                dxgi_capture::set_extra_rect(&self.label, self.hwnd.0 as isize, target);
+            }
+        }
+    }
+
+    /// The Start button's stone follows the theme; the user's own picture takes the same texture over.
+    fn sync_stone(&mut self) {
+        let want = (self.dock.media.is_none() && widgets::brand::stone_image(&self.dock.theme.id).is_some()).then(|| self.dock.theme.id.clone());
+        if want == self.stone {
+            return;
+        }
+        if let Some(m) = want.as_deref().and_then(widgets::brand::stone_image).and_then(|b| ui::icons::load_media(b, MEDIA_MAX_H)) {
+            self.renderer.set_media(m.w, m.h, &m.frames[0].0);
+        }
+        self.stone = want;
+        self.dirty = true;
+    }
+
+    /// Draw one frame; true once everything has settled (the genie icon rects may be measured). Widget side
+    /// effects of the frame go to `acts`.
+    fn draw(&mut self, index: usize, watch: &watch::Watch, acts: &mut Vec<Act>, load_icons: &mut Vec<String>, load_pictures: &mut Vec<(String, String)>) -> bool {
+        if !self.shown || self.frame_size == (0, 0) {
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32()).min(0.1);
+        self.last_frame = Some(now);
+        let s = self.scale as f32;
+        self.sync_stone();
+        let frame = self.dock.frame(dt, self.renderer.text(), s);
+        // Adaptive luminance, eased like the WebGL version (the first frame jumps straight to it).
+        self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
+        let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004;
+
+        self.sync_capture();
+        let pill = frame.pill;
+        let screen = self.to_screen(pill);
+        let inner = if self.live() {
+            [screen[0] - self.origin[0] as f32, screen[1] - self.origin[1] as f32, screen[2], screen[3]]
+        } else {
+            [0.0, 0.0, self.frame_size.0 as f32, self.frame_size.1 as f32]
+        };
+        let glass = GlassDraw {
+            look: self.look(),
+            hover: frame.hover,
+            viewport: {
+                let reach = if self.dock.dropping() { MELT_REACH } else if self.dock.beat > 0.0 { WAVE_REACH } else { 0.0 };
+                [(pill[0] - PAD) * s, (pill[1] - PAD - reach) * s, (pill[2] + 2.0 * PAD) * s, (pill[3] + 2.0 * (PAD + reach)) * s]
+            },
+            inner,
+        };
+        // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
+        let scene = scene_hash(&glass, &frame.quads, &frame.texts);
+        if self.dirty || scene != self.last_scene {
+            self.dirty = false;
+            self.last_scene = scene;
+            self.window.pre_present_notify();
+            if !self.renderer.render(&glass, &frame.quads, &frame.texts) && cfg!(debug_assertions) {
+                eprintln!("lucent-obsidian: {} frame not presented", self.label);
+            }
+        }
+        acts.extend(frame.acts);
+        load_icons.extend(frame.load_icons);
+        load_pictures.extend(frame.load_pictures);
+        // Every dock takes drags: hovering an app icon brings that app forward; drops only land with a shelf.
+        if !self.accepts_files {
+            self.accepts_files = true;
+            // winit's own drop target stays off (`with_drag_and_drop(false)`): it panics once COM runs in another
+            // mode on the UI thread.
+            file_drag::accept(self.hwnd, true);
+        }
+        if frame.focus != self.focused {
+            self.focused = frame.focus;
+            self.shared.keyboard.store(frame.focus, Ordering::Relaxed);
+            overlay::set_focusable(self.hwnd, frame.focus);
+        }
+        // An open flyout taller than the room above the capsule grows the window; it shrinks back once it closed.
+        let r = overlay::bar_rect(self.base, self.scale, self.dock.window_height() as f64, PAD as f64, self.dock.settings.edge_offset(), &self.dock.settings.position);
+        if r != self.window_rect {
+            let base = self.base;
+            self.layout(base);
+        }
+        self.sync_hit(index, watch);
+        if self.peek && !self.dock.holds() {
+            // The menu opened over a fullscreen app closed: back behind it.
+            self.peek = false;
+            if self.full {
+                self.hide();
+                return true;
+            }
+        }
+        self.sync_thumbs();
+        self.wake_at = frame.wake.map(|w| now + Duration::from_secs_f32(w));
+        if moving {
+            self.redraw();
+        } else {
+            // Settled: the next animation starts with a fresh dt instead of the idle gap.
+            self.last_frame = None;
+        }
+        !moving
+    }
+
+    /// The preview card's live DWM thumbnails follow it (registered once it has faded in, dropped when it closes).
+    fn sync_thumbs(&mut self) {
+        let live = if self.shown { self.dock.live_thumbs() } else { Vec::new() };
+        if live != self.thumbs {
+            self.thumbs = live;
+            let items = self.thumbs.iter().map(|(h, r)| (*h, r.map(f64::from))).collect();
+            if let Err(e) = window_previews::set_live(self.hwnd.0 as isize, self.scale, items) {
+                eprintln!("lucent-obsidian: live previews: {e}");
+            }
+        }
+    }
+
+    /// Screen rect of the icon of the app owning `hwnd` (the genie's target), `[left, top, right, bottom]`.
+    fn icon_of(&self, hwnd: i64) -> Option<[i32; 4]> {
+        let (_, r) = self.dock.window_icons().into_iter().find(|(h, _)| *h == hwnd)?;
+        let r = Self::rect_of(self.to_screen(r));
+        Some([r.left, r.top, r.right, r.bottom])
+    }
+}
+
+struct App {
+    options: Options,
+    proxy: EventLoopProxy<UserEvent>,
+    settings: Settings,
+    lang: Lang,
+    media: Option<Media>,
+    body: Body,
+    bars: Vec<Bar>,
+    gpus: Vec<Gpu>,
+    apps: Vec<AppEntry>,
+    /// Decoded icons, uploaded to every dock (one decode per icon whatever the number of monitors).
+    // shortcut: never evicted (a few tens of KB per app seen this session); bound it if sessions run for weeks.
+    icon_cache: HashMap<String, Vec<Vec<u8>>>,
+    requested: HashSet<String>,
+    icons: Sender<String>,
+    /// Decoded widget pictures (the latest few), uploaded to every dock.
+    picture_cache: HashMap<String, (Vec<Vec<u8>>, [f32; 4])>,
+    pictures: Sender<(String, String)>,
+    wake: Sender<()>,
+    watch: watch::Watch,
+    taskbar: Option<shell::TaskbarGuard>,
+    capture_started: bool,
+    genie_installed: bool,
+    /// Last window -> icon map sent to the genie.
+    icon_rects: Vec<(isize, RECT)>,
+    media_due: Option<Instant>,
+    /// Animated widget pictures: frames, the one shown, when the next is due.
+    anims: HashMap<String, (Vec<(Vec<Vec<u8>>, Duration)>, usize, Instant)>,
+    error: Option<String>,
+    /// The stored widget layout.
+    layout: Vec<widgets::Item>,
+    sink: Sink,
+    host: HostRef,
+    poller: Poller,
+    runner: Runner,
+    rt: tokio::runtime::Handle,
+    /// Services started so far (each once, on the first widget that needs it).
+    started: HashSet<Need>,
+    /// What the visible widgets read now.
+    demand: Vec<Need>,
+    /// A game is in front (« Mode jeu »): nothing polled, the island hidden, the process in efficiency mode; the next
+    /// working-set trim is due at this instant.
+    gaming: Option<Instant>,
+    /// The games (process ids) memory was already freed for, and when it last was.
+    boosted: std::collections::HashSet<u32>,
+    boosted_at: Option<Instant>,
+    mods: ModifiersState,
+    /// The LiveIsland, made on the first track; when it wants its next frame.
+    island: Option<island::Island>,
+    island_wake: Option<Instant>,
+    /// The toast overlay; when its next timer runs out.
+    toasts: toast::Toasts,
+    toast_due: Option<Instant>,
+    /// The Alt+Tab switcher, built once the dock shows and kept hidden.
+    switcher: Option<switcher::Switcher>,
+    /// The widget picker while it is open.
+    picker: Option<picker::Picker>,
+    /// Settings while it is open; when its last change is written to lucent.db (a slider drag is one write).
+    settings_panel: Option<settings::SettingsPanel>,
+    settings_save: Option<Instant>,
+    /// The Setup Wizard while it is open.
+    wizard: Option<wizard::Wizard>,
+    /// Alerts already fired, AI burn samples, last revenue; when the next prayer alert and calendar window are due.
+    automations: automations::Automations,
+    prayer_due: Option<Instant>,
+    calendar_due: Option<Instant>,
+    /// Settings › About « Install and restart »: the verified installer, started once the loop has ended.
+    install: Option<std::path::PathBuf>,
+    /// Lucent's own Start menu pins (`kv.start_pins`); None until the user pins or unpins one there.
+    start_list: Option<Vec<serde_json::Value>>,
+    /// « Annuler la dernière action »: the bar as it was before each change, newest last (30 at most).
+    history: Vec<Snapshot>,
+    /// Restoring a snapshot: the changes it makes are not recorded.
+    undoing: bool,
+    /// Pictures floating over every window, and the saved ones still to open once the main dock is up.
+    floaters: Vec<floating::Floater>,
+    /// Dock widgets dropped on the screen (`pinned.rs`), and the saved ones waiting for the main dock.
+    /// A drag held over an app icon: (its window, since, brought forward).
+    drag_hover: Option<(i64, Instant, bool)>,
+    pinned: Vec<pinned::Pinned>,
+    pinned_pending: Vec<pinned::Saved>,
+    /// The media widget pulled off the bar: it floats as the LiveIsland. None = no island at all.
+    island_item: Option<widgets::Item>,
+    float_pending: Vec<floating::Saved>,
+    /// The cover whose palette tints the glass (`ambient:<hash>`), empty while none does.
+    ambient_key: String,
+    /// The palette last decoded for `ambient_key`, re-applied when playback starts on the same cover.
+    ambient_pal: Option<[[f32; 3]; 3]>,
+    /// Each screen's own bar look (`bars_per_screen`), by monitor name (`kv.screen_settings`).
+    screen_settings: std::collections::BTreeMap<String, Settings>,
+    /// The bar Settings › Appearance edits: 0 = all bars, n = the bar on screen n.
+    settings_target: usize,
+    /// The bar whose widget layout edits land on (0 = the shared layout, n = the bar on screen n's own).
+    edit_bar: usize,
+    /// The bar the open widget picker edits.
+    picker_bar: usize,
+}
+
+/// The settings that make a bar's look: what a screen's own bar may change (`bars_per_screen`). Position, size of the
+/// window, auto-hide and everything app-wide stay shared.
+fn copy_look(to: &mut Settings, from: &Settings) {
+    to.theme = from.theme.clone();
+    to.accent = from.accent.clone();
+    to.glass_tint = from.glass_tint.clone();
+    to.glass_frost_level = from.glass_frost_level;
+    to.clear_mode = from.clear_mode;
+    to.sound_wave = from.sound_wave;
+    to.music_bulge = from.music_bulge;
+    to.glass_bulge = from.glass_bulge;
+    to.bar_outline = from.bar_outline;
+    to.dock_radius = from.dock_radius;
+    to.glass_refraction = from.glass_refraction;
+    to.start_button_width = from.start_button_width;
+    to.start_slot = from.start_slot;
+    to.apps_max = from.apps_max;
+    to.apps_scope = from.apps_scope.clone();
+    to.position = from.position.clone();
+    to.size = from.size.clone();
+    to.dock_offset = from.dock_offset;
+}
+
+/// A bar's body: the shared one, unless its own look asks for a flat one (live glass needs the shared capture).
+fn own_body(shared: Body, own: &Settings) -> Body {
+    match dock::body_of(own, shared == Body::Live) {
+        Body::Live => shared,
+        b => b,
+    }
+}
+
+/// What « Annuler » puts back.
+#[derive(Clone)]
+struct Snapshot {
+    settings: Settings,
+    layout: Vec<widgets::Item>,
+    start_list: Option<Vec<serde_json::Value>>,
+    pins: Vec<apps_enum::Pin>,
+}
+
+impl App {
+    /// Record the bar as it is now, before a change.
+    fn remember(&mut self) {
+        if self.undoing {
+            return;
+        }
+        let snap = Snapshot { settings: self.settings.clone(), layout: self.layout.clone(), start_list: self.start_list.clone(), pins: apps_enum::pins() };
+        let same = |a: &Snapshot| {
+            serde_json::to_string(&a.settings).ok() == serde_json::to_string(&snap.settings).ok()
+                && a.layout == snap.layout
+                && a.start_list == snap.start_list
+                && serde_json::to_string(&a.pins).ok() == serde_json::to_string(&snap.pins).ok()
+        };
+        if self.history.last().is_some_and(same) {
+            return;
+        }
+        self.history.push(snap);
+        if self.history.len() > 30 {
+            self.history.remove(0);
+        }
+    }
+
+    /// Put the bar back as it was before the last change.
+    fn undo(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(snap) = self.history.pop() else { return };
+        lucent_core::diagnostics::action("dock", "menu: undo");
+        self.undoing = true;
+        if let Err(e) = Db::open().map_err(|e| e.to_string()).and_then(|db| apps_enum::save_pins(&db, snap.pins)) {
+            eprintln!("lucent-obsidian: undo pins: {e}");
+        }
+        if snap.start_list != self.start_list {
+            self.set_start_list(snap.start_list);
+        }
+        if snap.layout != self.layout {
+            self.apply_layout(&snap.layout);
+        }
+        self.apply_settings(event_loop, snap.settings, true);
+        self.undoing = false;
+    }
+
+    /// Start what the visible widgets read and stop polling what they no longer read (a hidden dock reads nothing).
+    fn sync_demand(&mut self) {
+        let mut needs: Vec<Need> = self.bars.iter().filter(|b| b.visible()).flat_map(|b| b.dock.widgets.needs()).collect();
+        if self.gaming.is_some() {
+            needs.clear();
+        } else {
+            self.extra_needs(&mut needs);
+        }
+        needs.sort();
+        needs.dedup();
+        if needs == self.demand {
+            return;
+        }
+        for &n in &needs {
+            if self.started.insert(n) {
+                self.start_service(n);
+            }
+        }
+        telemetry::set_demand(MAIN, needs.contains(&Need::Telemetry));
+        telemetry::set_dock_hidden(!self.bars.iter().any(Bar::visible));
+        self.poller.demand(needs.clone());
+        self.demand = needs;
+    }
+
+    /// What is read whatever the docks show (island, pinned widgets, picker, automations).
+    fn extra_needs(&self, needs: &mut Vec<Need>) {
+        // The LiveIsland follows the media session whatever the dock shows; pinned widgets read what they read on the bar.
+        // The wheel over app icons sets their volume: the mixer is always read.
+        needs.push(Need::Mixer);
+        if self.island_item.is_some() {
+            needs.push(Need::Media);
+        }
+        needs.extend(self.pinned.iter().flat_map(|p| p.needs()));
+        if let Some(p) = &self.picker {
+            needs.extend(p.needs());
+        }
+        // The automations read the calendar, AI and revenue feeds even with no such widget (the poller only fetches
+        // the providers the user configured, like the Tauri app's).
+        let a = &self.settings.automations;
+        if a.pre_meeting_pause.enabled || a.renewal_reminder.enabled || a.ai_limit_warning.enabled || a.revenue_milestone.enabled {
+            needs.push(Need::Providers);
+        }
+    }
+
+    /// « Mode jeu »: a game came to the front or left it.
+    fn set_gaming(&mut self, on: bool) {
+        if on == self.gaming.is_some() {
+            return;
+        }
+        // The first trim comes once the docks are hidden and the polls stopped; then every 20 s (see Tick).
+        self.gaming = on.then(|| Instant::now() + Duration::from_millis(1500));
+        if let Some(is) = &mut self.island {
+            is.suppressed = on;
+            is.sync_visible();
+        }
+        if on {
+            self.toasts.dismiss_all();
+        }
+        lucent_core::win32::working_set::set_quiet(on);
+        self.sync_demand();
+        lucent_core::win32::exit_log(&format!("lucent-obsidian: game mode {}", if on { "on, quiet" } else { "off" }));
+    }
+
+    /// An icon a widget of dock `i` shows: from the decoded cache, else from the loader (it reaches every dock).
+    fn want_icon(&mut self, i: usize, key: String) {
+        match self.icon_cache.get(&key) {
+            Some(mips) => {
+                let bar = &mut self.bars[i];
+                let layer = bar.dock.icons.assign(&key);
+                bar.renderer.set_icon(layer, mips);
+                bar.force();
+            }
+            None => {
+                if self.requested.insert(key.clone()) {
+                    let _ = self.icons.send(key);
+                }
+            }
+        }
+    }
+
+    fn want_picture(&mut self, i: usize, key: String, src: String) {
+        match self.picture_cache.get(&key) {
+            Some((mips, uv)) => {
+                let bar = &mut self.bars[i];
+                let layer = bar.dock.pictures.assign(&key, *uv);
+                bar.renderer.set_picture(layer, mips);
+                bar.force();
+            }
+            None => {
+                if self.requested.insert(key.clone()) {
+                    let _ = self.pictures.send((key, src));
+                }
+            }
+        }
+    }
+
+    fn start_service(&self, n: Need) {
+        match n {
+            Need::Telemetry => telemetry::start(self.sink.clone()),
+            // The per-app mixer runs on the same worker: without it every app volume read failed (empty mixer).
+            Need::Audio | Need::Mixer => audio::start(self.sink.clone()),
+            Need::Media => media_smtc::start(self.sink.clone()),
+            Need::ScreenTime => screen_time::start(self.host.clone()),
+            Need::Clipboard => {
+                if let Err(e) = clipboard::ensure_started(&self.host) {
+                    eprintln!("lucent-obsidian: clipboard: {e}");
+                }
+            }
+            Need::AppIndex => {
+                let snapshot = self.host.db().kv_get("app_index").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+                let host = self.host.clone();
+                app_search::start(snapshot, move |hits| {
+                    if let Ok(json) = serde_json::to_string(hits) {
+                        let _ = host.db().kv_set("app_index", &json);
+                    }
+                });
+            }
+            Need::Providers => {
+                self.rt.spawn(api_poller::run(self.host.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    /// The monitors that get a dock.
+    fn wanted(&self, event_loop: &ActiveEventLoop) -> Result<Vec<MonitorHandle>, String> {
+        let all = ordered_monitors(event_loop);
+        Ok(match self.options.monitor {
+            Some(i) => {
+                let count = all.len();
+                vec![all.into_iter().nth(i).ok_or(format!("--monitor {i} : only {count} monitor(s)"))?]
+            }
+            None if self.settings.dock_all_monitors => all,
+            None => all.into_iter().take(1).collect(),
+        })
+    }
+
+    /// Where a dock sits on `monitor`: its work area, or the whole monitor while lucent-obsidian hides the taskbar
+    /// (then its own reserved band must not push it up).
+    fn base(&self, monitor: &MonitorHandle) -> Option<(RECT, RECT)> {
+        let (work, full) = overlay::areas(hmonitor(monitor))?;
+        Some((if self.taskbar.as_ref().is_some_and(|t| t.hides()) { full } else { work }, full))
+    }
+
+    fn bar_of(&self, id: WindowId) -> Option<usize> {
+        self.bars.iter().position(|b| b.window.id() == id)
+    }
+
+    /// Settings changed for bar `n` (0 = all bars): that screen keeps its own look, everything else is the app's.
+    fn apply_for(&mut self, event_loop: &ActiveEventLoop, n: usize, s: Settings) {
+        let s = match n {
+            0 => s,
+            n => {
+                if let Some(name) = self.bars.get(n - 1).and_then(|b| b.monitor.name()) {
+                    self.screen_settings.insert(name, s.clone());
+                    if let Ok(j) = serde_json::to_string(&self.screen_settings) {
+                        let _ = self.host.db().kv_set("screen_settings", &j);
+                    }
+                }
+                let mut g = s;
+                copy_look(&mut g, &self.settings);
+                g
+            }
+        };
+        self.apply_settings(event_loop, s, true);
+    }
+
+    /// The settings of the bar on `monitor`: the app's, with that screen's own look when bars differ per screen.
+    fn settings_for(&self, monitor: &MonitorHandle) -> Settings {
+        let mut s = self.settings.clone();
+        if s.bars_per_screen {
+            if let Some(own) = monitor.name().and_then(|n| self.screen_settings.get(&n)) {
+                copy_look(&mut s, own);
+            }
+        }
+        s
+    }
+
+    /// Where the bar on `monitor` keeps its own widget layout (`bars_per_screen` only).
+    fn layout_key(&self, monitor: &MonitorHandle) -> Option<String> {
+        self.settings.bars_per_screen.then(|| monitor.name()).flatten().map(|n| format!("layout:{n}"))
+    }
+
+    /// The stored layout (modules turned off included) of the bar on `monitor`: its own, else the shared one.
+    fn stored_layout_of(&self, monitor: &MonitorHandle) -> Vec<widgets::Item> {
+        let db = self.host.db();
+        let own = self.layout_key(monitor).and_then(|k| db.kv_get(&k));
+        widgets::layout(own.or_else(|| db.kv_get("layout")).as_deref(), &[])
+    }
+
+    /// The shown layout of the bar on `monitor`.
+    fn layout_of(&self, monitor: &MonitorHandle) -> Vec<widgets::Item> {
+        match self.layout_key(monitor).and_then(|k| self.host.db().kv_get(&k)) {
+            Some(j) => widgets::layout(Some(&j), &self.settings.disabled_modules),
+            None => self.layout.clone(),
+        }
+    }
+
+    /// The layout edits apply to right now (`edit_bar`).
+    fn edit_layout(&self) -> Vec<widgets::Item> {
+        match self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)) {
+            Some(b) => self.layout_of(&b.monitor),
+            None => self.layout.clone(),
+        }
+    }
+
+    fn create_bar(&mut self, event_loop: &ActiveEventLoop, monitor: MonitorHandle, index: usize) -> Result<Bar, String> {
+        let (base, full) = self.base(&monitor).ok_or("GetMonitorInfo failed")?;
+        let mut dock = Dock::new(self.settings_for(&monitor), self.lang);
+        dock.media = self.media.clone();
+        dock.set_start_list(self.start_list.clone());
+        let r = overlay::bar_rect(base, monitor.scale_factor(), dock.window_height() as f64, PAD as f64, dock.settings.edge_offset(), &dock.settings.position);
+        let label = if index == 0 { MAIN.to_string() } else { format!("{MAIN}-{index}") };
+        let attrs = Window::default_attributes()
+            .with_title("Lucent Obsidian")
+            .with_transparent(true)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_visible(false)
+            .with_active(false)
+            .with_position(PhysicalPosition::new(r.left, r.top))
+            .with_inner_size(PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32))
+            .with_no_redirection_bitmap(true)
+            .with_skip_taskbar(true)
+            .with_undecorated_shadow(false)
+            .with_drag_and_drop(false)
+            .with_class_name("LucentObsidianDock");
+        let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("create_window: {e}"))?);
+        let RawWindowHandle::Win32(handle) = window.window_handle().map_err(|e| e.to_string())?.as_raw() else {
+            return Err("not a Win32 window".into());
+        };
+        let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+        // Extra docks get live glass of their own only with « Verre liquide sur tous les écrans ».
+        let shared = if index > 0 && self.body == Body::Live && (self.snapshot() || !self.settings.glass_all_monitors) { Body::Solid } else { self.body };
+        let body = own_body(shared, &dock.settings);
+        // The main dock is excluded right away (snapshot mode lets the core drop it once its still is taken); an
+        // extra dock's capture thread sets its own exclusion before its first read.
+        overlay::prepare(hwnd, index == 0 && body == Body::Live && !self.snapshot());
+
+        let instance = lucent_render::instance();
+        let surface = instance.create_surface(window.clone()).map_err(|e| format!("create_surface: {e}"))?;
+        // The GPU scanning out this monitor, not the power-saving one: on an APU + discrete card the iGPU cost a
+        // cross-adapter copy per present (measured 33 % of its 3D engine while hovering). One device per adapter.
+        let scanout = dxgi_capture::adapter_ids_for(&full);
+        let gpu = match self.gpus.iter().find(|g| g.serves(scanout, &surface)) {
+            Some(g) => g.clone(),
+            None => {
+                let g = Gpu::new(&instance, &surface, scanout)?;
+                let i = g.adapter.get_info();
+                diag::note_gpu(&i.name, &format!("{:?}", i.backend), &format!("{:?}", i.device_type), &i.driver, &i.driver_info);
+                self.gpus.push(g.clone());
+                g
+            }
+        };
+        if !self.genie_installed && !self.options.cpu_genie {
+            self.genie_installed = true;
+            genie_gpu::install(&gpu);
+        }
+        let size = window.inner_size();
+        let renderer = GlassRenderer::new(&gpu, surface, size.width, size.height, self.lang.code())?;
+        let shared = Arc::new(Shared::default());
+        let mut bar = Bar {
+            label,
+            monitor,
+            dock,
+            renderer,
+            window,
+            hwnd,
+            shared,
+            window_rect: r,
+            monitor_rect: full,
+            scale: 1.0,
+            cursor: (i32::MIN / 2, i32::MIN / 2),
+            interactive: false,
+            body,
+            test_pill: self.options.test_pill,
+            origin: [0; 2],
+            frame_size: (0, 0),
+            capture_rect: None,
+            lum: -1.0,
+            lum_target: 0.0,
+            last_frame: None,
+            shown: false,
+            full: false,
+            auto_hidden: false,
+            peek: false,
+            thumbs: Vec::new(),
+            wake_at: None,
+            base,
+            focused: false,
+            accepts_files: false,
+            dirty: true,
+            last_scene: 0,
+            stone: None,
+        };
+        bar.dock.set_layout(self.layout_of(&bar.monitor));
+        if let Some(m) = &bar.dock.media {
+            bar.renderer.set_media(m.w, m.h, &m.frames[self.media_due.map_or(0, |_| bar.dock.media_frame)].0);
+        }
+        // Icons already decoded for the other docks.
+        bar.dock.set_apps(self.apps.clone());
+        for (key, mips) in &self.icon_cache {
+            let layer = bar.dock.icons.assign(key);
+            bar.renderer.set_icon(layer, mips);
+        }
+        for (key, (mips, uv)) in &self.picture_cache {
+            let layer = bar.dock.pictures.assign(key, *uv);
+            bar.renderer.set_picture(layer, mips);
+        }
+        start_cursor_thread(index, self.proxy.clone(), bar.shared.clone());
+        bar.layout(base);
+        if !bar.live() {
+            bar.upload_flat();
+            bar.show();
+        } else if index > 0 {
+            // An extra dock's capture runs only while its window is visible: shown now, empty until the first frame.
+            bar.show();
+        }
+        Ok(bar)
+    }
+
+    /// One dock per wanted monitor; rebuilt when the monitors changed, re-placed otherwise.
+    fn sync_bars(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let wanted = self.wanted(event_loop)?;
+        let same = wanted.len() == self.bars.len()
+            && wanted.iter().zip(&self.bars).all(|(m, b)| m.hmonitor() == b.monitor.hmonitor() && self.base(m).map(|x| x.1) == Some(b.monitor_rect));
+        if same {
+            for i in 0..self.bars.len() {
+                if let Some((base, _)) = self.base(&self.bars[i].monitor.clone()) {
+                    self.bars[i].layout(base);
+                }
+            }
+        } else {
+            // Windows (and their capture slots) go before the new ones come.
+            let data = self.bars.first_mut().map(|b| std::mem::take(&mut b.dock.widgets.data));
+            self.bars.clear();
+            for (i, m) in wanted.into_iter().enumerate() {
+                let bar = self.create_bar(event_loop, m, i)?;
+                self.bars.push(bar);
+            }
+            self.seed_bars(data);
+            if self.body == Body::Live {
+                if !self.capture_started {
+                    self.capture_started = true;
+                    graphics::start(self.sink.clone());                }
+                let extras = self.bars.len() > 1 && !self.snapshot() && self.settings.glass_all_monitors;
+                // A main bar with its own flat look (bars per screen) takes no capture and stays capturable.
+                graphics::configure(Some(self.bars[0].hwnd.0 as isize), self.bars[0].body == Body::Live, self.snapshot(), extras);
+                // Extra rects sent before `configure` enabled them were dropped.
+                for bar in &mut self.bars {
+                    bar.capture_rect = None;
+                    bar.sync_capture();
+                }
+            }
+            self.sync_watch();
+            set_overlays_hidden(false);
+        }
+        self.sync_bands();
+        self.icon_rects.clear();
+        self.sync_icon_rects();
+        self.sync_keys();
+        Ok(())
+    }
+
+    /// The keyboard helper for the keys Lucent takes over: the lone Win key (it gives the primary dock the keyboard) and
+    /// Alt+Tab.
+    fn sync_keys(&self) {
+        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, self.settings.alt_tab);
+    }
+
+    /// Hidden, ready for the next Alt+Tab (a window and its renderer take too long to build on the key press).
+    fn prepare_switcher(&mut self, event_loop: &ActiveEventLoop) {
+        let exclude = self.panels_excluded();
+        if !self.settings.alt_tab || self.switcher.as_ref().is_some_and(|s| s.excluded == exclude) {
+            return;
+        }
+        match switcher::Switcher::new(event_loop, &mut self.gpus, self.lang, exclude) {
+            Ok(s) => self.switcher = Some(s),
+            Err(e) => eprintln!("lucent-obsidian: switcher: {e}"),
+        }
+    }
+
+    fn on_alt_tab(&mut self, event_loop: &ActiveEventLoop, key: win_key::AltKey, wins: Option<Vec<switcher::Win>>, at: Instant) {
+        use win_key::AltKey;
+        // Too late: the helper gives this press to Windows. It may ask again from here on.
+        if at.elapsed() > Duration::from_millis(350) {
+            if wins.is_some() {
+                switcher::closed();
+            }
+            let _ = std::thread::Builder::new().name("lucent-alt-ack".into()).spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                win_key::alt_ack();
+            });
+            return;
+        }
+        win_key::alt_ack();
+        if wins.is_some() {
+            self.prepare_switcher(event_loop);
+        }
+        let Some(s) = &mut self.switcher else { return switcher::closed() };
+        let mut pick = None;
+        match (key, wins) {
+            (AltKey::Tab { back }, Some(wins)) => s.open(wins, back),
+            (AltKey::Tab { back }, None) => s.step(if back { -1 } else { 1 }),
+            (AltKey::Move(x, y), _) => s.arrow(x, y),
+            (AltKey::Cancel, _) => s.close(),
+            (AltKey::Commit, _) => pick = s.commit(),
+        }
+        self.switch_to(pick);
+    }
+
+    /// A minimized window comes back out of its dock icon, like a click on it.
+    fn switch_to(&self, hwnd: Option<i64>) {
+        let Some(hwnd) = hwnd else { return };
+        let icon = self.bars.first().filter(|_| self.settings.macos_window_animation && !motion::reduced()).and_then(|b| b.icon_of(hwnd));
+        switcher::switch_to(hwnd, icon);
+    }
+
+    fn switcher_event(&mut self, event: WindowEvent) {
+        let Some(s) = self.switcher.as_mut() else { return };
+        if matches!(event, WindowEvent::RedrawRequested) {
+            return self.draw_switcher();
+        }
+        let pick = s.window_event(event);
+        self.switch_to(pick);
+    }
+
+    fn draw_switcher(&mut self) {
+        let (Some(s), Some(bar)) = (self.switcher.as_mut(), self.bars.first()) else { return };
+        let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+        for key in s.draw(&style, &bar.dock.widgets.data) {
+            match self.icon_cache.get(&key) {
+                Some(mips) => {
+                    s.panel.set_icon(&key, mips);
+                    s.panel.redraw();
+                }
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.icons.send(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// New dock windows start from what the providers last said: most answer again only on their next poll
+    /// (a theme switch left every tile on « Loading… »). Same app list, so the carried pins match.
+    fn seed_bars(&mut self, data: Option<widgets::data::Data>) {
+        let Some(d) = data else { return };
+        for bar in &mut self.bars {
+            bar.dock.widgets.data = d.clone();
+            bar.redraw();
+        }
+    }
+
+    /// A lone Win press toggles Lucent's Start menu (press 1 opens, 2 closes, 3 opens); a lone press never opens
+    /// Windows' own Start (Tauri parity: the second press used to close ours and open native Start).
+    fn on_win_key(&mut self, press: u64) {
+        win_key::answered(press);
+        let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.widgets.menu_open()).collect();
+        if open.is_empty() {
+            let Some(bar) = self.bars.first_mut() else { return };
+            bar.dock.toggle_start();
+            // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a
+            // fullscreen app shows over it until the menu closes (`peek`).
+            bar.auto_hidden = false;
+            bar.dock.set_hidden(false);
+            bar.peek = bar.full;
+            bar.show();
+            bar.sync_hit(0, &self.watch);
+            bar.redraw();
+            return;
+        }
+        for i in open {
+            let bar = &mut self.bars[i];
+            bar.dock.toggle_start();
+            bar.sync_hit(i, &self.watch);
+            bar.redraw();
+        }
+    }
+
+    /// Live glass <-> theme surface, or snapshot mode on / off, on the docks as they are (no new windows).
+    fn swap_glass(&mut self, body: Body) {
+        self.body = body;
+        let snapshot = self.snapshot();
+        let extras_live = !snapshot && self.settings.glass_all_monitors;
+        for (i, bar) in self.bars.iter_mut().enumerate() {
+            // Same rule as `create_bar`: extra docks keep live glass only with their own capture.
+            let shared = if i > 0 && body == Body::Live && !extras_live { Body::Solid } else { body };
+            bar.body = own_body(shared, &bar.dock.settings);
+        }
+        if body == Body::Live {
+            if !self.capture_started {
+                self.capture_started = true;
+                graphics::start(self.sink.clone());
+            }
+            let extras = self.bars.len() > 1 && extras_live;
+            graphics::configure(Some(self.bars[0].hwnd.0 as isize), self.bars[0].body == Body::Live, snapshot, extras);
+            for bar in &mut self.bars {
+                bar.capture_rect = None;
+                bar.sync_capture();
+            }
+        } else if self.capture_started {
+            graphics::configure(None, false, false, false);
+        }
+        for bar in &mut self.bars {
+            if !bar.live() {
+                bar.upload_flat();
+            }
+            bar.redraw();
+        }
+    }
+
+    /// « Réserver l'espace » while the taskbar is hidden: a band per dock off its monitor's work area.
+    fn sync_bands(&self) {
+        let Some(t) = self.taskbar.as_ref().filter(|t| t.hides()) else { return };
+        let s = &self.settings;
+        let bands = if s.reserves_space() {
+            self.bars
+                .iter()
+                .map(|b| {
+                    let m = b.monitor_rect;
+                    let o = &b.dock.settings;
+                    (MonitorRect { x: m.left, y: m.top, width: (m.right - m.left) as u32, height: (m.bottom - m.top) as u32 }, o.dock_height() + o.edge_offset(), b.scale, DockEdge::parse(&o.position))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        t.set_bands(bands);
+    }
+
+    /// The genie's targets: every listed window -> its app icon on the dock of the window's monitor (else the primary
+    /// dock). Sent only when it changed.
+    fn sync_icon_rects(&mut self) {
+        let mut map: HashMap<i64, (usize, RECT)> = HashMap::new();
+        for (bi, bar) in self.bars.iter().enumerate() {
+            for (hwnd, r) in bar.dock.window_icons() {
+                let rect = Bar::rect_of(bar.to_screen(r));
+                let here = bi == 0 || monitor_rect_of(HWND(hwnd as isize as *mut core::ffi::c_void)) == Some(bar.monitor_rect);
+                if here {
+                    map.insert(hwnd, (bi, rect));
+                }
+            }
+        }
+        let mut rects: Vec<(isize, RECT)> = map.into_iter().map(|(h, (_, r))| (h as isize, r)).collect();
+        rects.sort_by_key(|(h, _)| *h);
+        if rects != self.icon_rects {
+            self.icon_rects = rects.clone();
+            genie::set_icon_rects(rects);
+        }
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop, why: &str) {
+        // Every way out leaves a line: a dock that « closes by itself » is read from here.
+        let err = self.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+        lucent_core::win32::exit_log(&format!("lucent-obsidian: quit from {why}{err}"));
+        if self.settings_save.is_some() {
+            self.save_settings();
+        }
+        win_key::set_enabled(None, false, false);
+        self.switcher = None;
+        self.island = None;
+        self.pinned.clear();
+        self.toasts = toast::Toasts::default();
+        self.picker = None;
+        self.settings_panel = None;
+        self.wizard = None;
+        genie::set_title_bar_hook(false);
+        self.bars.clear();
+        // The taskbar and the work areas come back before anything else can go wrong.
+        self.taskbar = None;
+        sentinel::stop();
+        event_loop.exit();
+    }
+
+    fn command(&mut self, i: usize, cmd: Option<Command>, event_loop: &ActiveEventLoop) {
+        // A bar's own widget edits stay on that bar when each screen has its own.
+        self.edit_bar = if self.settings.bars_per_screen && self.bars.len() > 1 { i + 1 } else { 0 };
+        let Some(cmd) = cmd else { return };
+        if matches!(cmd, Command::Pin { .. } | Command::Unpin(_) | Command::SaveOrder(_) | Command::PinStart { .. } | Command::UnpinStart(_) | Command::ResetAppIcon(_)) {
+            self.remember();
+        }
+        let mut icon = None;
+        match &cmd {
+            Command::Quit => {
+                lucent_core::diagnostics::action("dock", "menu: restore and quit");
+                return self.quit(event_loop, concat!("main.rs:", line!()));
+            }
+            Command::AddWidgets => return self.open_picker(event_loop),
+            Command::Settings => {
+                // With a look per screen, a bar's Settings open on its own look.
+                if self.settings.bars_per_screen && self.bars.len() > 1 {
+                    self.settings_target = i + 1;
+                    return self.open_settings(event_loop, Some(settings::Tab::Appearance));
+                }
+                return self.open_settings(event_loop, None);
+            }
+            Command::Launch(t) if t == widgets::act::GAMES_APP => return self.open_settings(event_loop, Some(settings::Tab::Gaming)),
+            Command::Undo => return self.undo(event_loop),
+            Command::Apply(new) => {
+                let new = (*new.0).clone();
+                // A bar resized or moved by hand: with a bar per screen, only that one.
+                return self.apply_for(event_loop, self.edit_bar, new);
+            }
+            Command::SetSpan(instance, span) => {
+                let items: Vec<widgets::Item> = self.edit_layout().iter().map(|it| if &it.instance == instance { widgets::Item { span: *span, ..it.clone() } } else { it.clone() }).collect();
+                return self.apply_layout(&items);
+            }
+            Command::MoveWidget(inst, anchor, after) => {
+                let mut items = self.edit_layout();
+                let Some(from) = items.iter().position(|it| &it.instance == inst) else { return };
+                let moved = items.remove(from);
+                let Some(a) = items.iter().position(|it| &it.instance == anchor) else { return };
+                items.insert(if *after { a + 1 } else { a }, moved);
+                return self.apply_layout(&items);
+            }
+            Command::FloatWidget(item, at) => {
+                lucent_core::diagnostics::action("dock", "widget pulled out to float");
+                return self.float_widget(event_loop, i, item.clone(), *at);
+            }
+            Command::RemoveWidget(instance) => {
+                lucent_core::diagnostics::action("dock", "menu: remove widget");
+                let items: Vec<widgets::Item> = self.edit_layout().into_iter().filter(|it| &it.instance != instance).collect();
+                // The other docks lose it now; this one keeps its drop melting while the slot closes.
+                return self.apply_layout(&items);
+            }
+            Command::PickAppIcon(id) => {
+                let title = if self.lang == i18n::Lang::Fr { "Changer l'icône" } else { "Change icon" };
+                return self.runner.send(Act::AppIcon(self.bars[i].hwnd.0 as isize, id.clone(), title.into()));
+            }
+            Command::ResetAppIcon(id) => return self.runner.send(Act::AppIconReset(id.clone())),
+            Command::PickFramePicture(instance) => {
+                let title = i18n::ui(self.lang, "menu.framePicture").trim_end_matches('…').to_string();
+                self.runner.send(Act::FrameImage(self.bars[i].hwnd.0 as isize, instance.clone(), title));
+                return;
+            }
+            Command::FloatPicture(name) => return self.runner.send(Act::FloatCopy(name.clone())),
+            Command::FloatNew => {
+                let title = i18n::ui(self.lang, "menu.floatNew").trim_end_matches('…').to_string();
+                self.runner.send(Act::FloatPick(self.bars[i].hwnd.0 as isize, title));
+                return;
+            }
+            Command::SaveNote(id, text) => return self.runner.send(Act::NoteSave(id.clone(), text.clone())),
+            Command::PickStartPicture => {
+                let title = i18n::ui(self.lang, "startbtn.change").trim_end_matches('…').to_string();
+                self.runner.send(Act::StartImage(self.bars[i].hwnd.0 as isize, title));
+                return;
+            }
+            Command::ResetStartPicture => {
+                let mut new = self.settings.clone();
+                new.start_button_image_path = None;
+                return self.apply_settings(event_loop, new, true);
+            }
+            Command::PinStart { target, name, icon_key } => {
+                let mut list = self.start_list.clone().unwrap_or_else(|| self.bars.first().map_or(Vec::new(), |b| b.dock.start_pin_values()));
+                if !list.iter().any(|p| p.get("path").and_then(|v| v.as_str()) == Some(target)) {
+                    list.push(serde_json::json!({ "name": name, "path": target, "iconKey": icon_key }));
+                }
+                return self.set_start_list(Some(list));
+            }
+            Command::UnpinStart(target) => {
+                let mut list = self.start_list.clone().unwrap_or_else(|| self.bars.first().map_or(Vec::new(), |b| b.dock.start_pin_values()));
+                list.retain(|p| p.get("path").and_then(|v| v.as_str()) != Some(target));
+                return self.set_start_list(Some(list));
+            }
+            Command::Activate(hwnd) => {
+                note_foreground(unsafe { GetCurrentProcessId() });
+                // « Animation de fenêtre » off: Windows' own minimize / restore (no icon, no genie).
+                if self.settings.macos_window_animation {
+                    icon = self.bars[i].icon_of(*hwnd);
+                }
+            }
+            Command::SaveOrder(order) => {
+                // Every dock shows the new order at once.
+                self.settings.app_order = order.clone();
+                for (k, bar) in self.bars.iter_mut().enumerate() {
+                    if k != i {
+                        bar.dock.settings.app_order = order.clone();
+                        bar.dock.set_apps(self.apps.clone());
+                        bar.redraw();
+                    }
+                }
+            }
+            _ => {}
+        }
+        run(cmd, icon, self.wake.clone());
+        // « Épingler au dock et au menu Démarrer »: the Start pin follows the dock pin.
+        if let Some(next) = self.bars.get_mut(i).and_then(|b| b.dock.pending_cmd.take()) {
+            self.command(i, Some(next), event_loop);
+        }
+    }
+
+    /// Lucent's Start pins changed: saved, and every dock's Start menu shows them.
+    fn set_start_list(&mut self, list: Option<Vec<serde_json::Value>>) {
+        if let Some(l) = &list {
+            if let Err(e) = self.host.db().kv_set("start_pins", &serde_json::Value::Array(l.clone()).to_string()) {
+                eprintln!("lucent-obsidian: start pins: {e}");
+            }
+        }
+        self.start_list = list;
+        for bar in &mut self.bars {
+            bar.dock.set_start_list(self.start_list.clone());
+            bar.redraw();
+        }
+    }
+
+    fn on_watch(&mut self, event: watch::Event, event_loop: &ActiveEventLoop) {
+        match event {
+            watch::Event::Fullscreen(i, full) => {
+                let Some(bar) = self.bars.get_mut(i) else { return };
+                bar.full = full;
+                if full {
+                    bar.dock.dismiss();
+                    bar.hide();
+                } else if !bar.auto_hidden {
+                    bar.show();
+                }
+                // The title-bar genie is refused behind a fullscreen app.
+                set_overlays_hidden(self.bars.iter().any(|b| b.full));
+                if let Some(is) = &mut self.island {
+                    // Shown over fullscreen apps (always on top), not over a game in « Mode jeu ».
+                    is.suppressed = self.gaming.is_some();
+                    is.sync_visible();
+                }
+                // Silent over a fullscreen app (the WebView's overlay was too).
+                if i == 0 && full {
+                    self.toasts.dismiss_all();
+                }
+            }
+            watch::Event::AutoHide(i, effect) => {
+                let Some(bar) = self.bars.get_mut(i) else { return };
+                match effect {
+                    AutoHideEffect::StartHide => bar.dock.set_hidden(true),
+                    AutoHideEffect::FinishHide => {
+                        bar.auto_hidden = true;
+                        bar.hide();
+                    }
+                    AutoHideEffect::Reveal => {
+                        bar.auto_hidden = false;
+                        bar.dock.set_hidden(false);
+                        if !bar.full {
+                            bar.show();
+                        }
+                    }
+                }
+                bar.redraw();
+            }
+            watch::Event::Monitors => {
+                if let Err(e) = self.sync_bars(event_loop) {
+                    self.error = Some(e);
+                    self.quit(event_loop, concat!("main.rs:", line!()));
+                }
+            }
+            watch::Event::Tick => {
+                if let Some(t) = &self.taskbar {
+                    t.enforce();
+                }
+                if self.gaming.is_some_and(|due| Instant::now() >= due) {
+                    self.gaming = Some(Instant::now() + Duration::from_secs(20));
+                    lucent_core::win32::working_set::trim_own_working_set();
+                }
+            }
+            watch::Event::Game(on) => {
+                self.set_gaming(on);
+                let mut pid = 0;
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+                // Once per game, and not again for one just started from the launcher.
+                if on && self.boosted.insert(pid) && self.boosted_at.is_none_or(|t| t.elapsed() > Duration::from_secs(180)) {
+                    self.runner.send(Act::GameBoost);
+                }
+            }
+            watch::Event::Maximized(i, on) => {
+                let Some(bar) = self.bars.get_mut(i) else { return };
+                bar.dock.wide = on;
+                bar.sync_capture();
+                bar.redraw();
+            }
+        }
+    }
+
+    /// A media event for the LiveIsland, made the first time a track shows up.
+    fn island_data(&mut self, event_loop: &ActiveEventLoop, topic: &str, v: serde_json::Value) {
+        let has_track = v.get("available").and_then(serde_json::Value::as_bool) == Some(true) && v.get("title").and_then(serde_json::Value::as_str).is_some_and(|t| !t.is_empty());
+        if self.island.is_none() && has_track && self.island_item.is_some() {
+            // The first media state can come before the docks exist: placed from the primary monitor, not a dock.
+            let Some(monitor) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) else { return };
+            let Some((work, _)) = overlay::areas(hmonitor(&monitor)) else { return };
+            let pos = island::saved_pos(self.host.db().kv_get(island::KV_POS).as_deref()).unwrap_or_else(|| island::default_pos(work, monitor.scale_factor()));
+            let exclude = self.panels_excluded();
+            match island::Island::new(event_loop, &mut self.gpus, self.lang, pos, exclude) {
+                Ok(mut is) => {
+                    // Shown over fullscreen apps (always on top), not over a game in « Mode jeu ».
+                    is.suppressed = self.gaming.is_some();
+                    self.island = Some(is);
+                    self.ambient_key.clear();
+                    self.sync_ambient();
+                }
+                Err(e) => eprintln!("lucent-obsidian: live island: {e}"),
+            }
+        }
+        if let Some(is) = &mut self.island {
+            is.apply(topic, v);
+        }
+    }
+
+    /// Panels hide from screen capture only while live glass captures the desktop (it must not refract them).
+    fn panels_excluded(&self) -> bool {
+        self.body == Body::Live && !self.snapshot()
+    }
+
+    /// « Visible dans les captures » (or `--snapshot`): the glass refracts one still frame and stays capturable.
+    fn snapshot(&self) -> bool {
+        self.options.snapshot || self.settings.capture_visible
+    }
+
+    /// The docks, auto-hide and fullscreen rules for the watcher.
+    fn sync_watch(&self) {
+        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)) }).collect();
+        let s = &self.settings;
+        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: s.fullscreen_dwell_reveal };
+        self.watch.set_docks(docks, rules);
+    }
+
+    fn island_event(&mut self, event: WindowEvent) {
+        let Some(is) = self.island.as_mut() else { return };
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            if is.window_event(&event) {
+                // Right-click: the media widget goes back on the dock.
+                self.island = None;
+                let _ = self.host.db().kv_set(KV_ISLAND, "");
+                if let Some(item) = self.island_item.take() {
+                    self.dock_widget_back(item);
+                }
+            }
+            if matches!(event, WindowEvent::Moved(_)) {
+                self.update_lures();
+            }
+            return;
+        }
+        let Some(bar) = self.bars.first() else { return };
+        // Like the floating widgets: live liquid glass only on a liquid-glass theme, else the blurred cover.
+        // The player stays opaque (blurred cover, Liner band tucked under it): no live glass.
+        let live = false;
+        is.panel.set_live(live.then(|| island::LABEL.to_string()));
+        is.panel.opacity = if is.panel.ambient.is_some() && !live { 0.0 } else { 1.0 };
+        // The mixer the bar already read (the poller sends only changes).
+        let mixer = bar.dock.widgets.data.get("mixer").clone();
+        if !mixer.is_null() {
+            is.data.apply("mixer", mixer);
+        }
+        let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+        let frame = is.draw(&style);
+        for a in frame.acts {
+            self.runner.send(a);
+        }
+        for (key, src) in frame.pictures {
+            match self.picture_cache.get(&key) {
+                Some((mips, uv)) => is.panel.set_picture(&key, mips, *uv),
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.pictures.send((key, src));
+                    }
+                }
+            }
+        }
+        if frame.moving {
+            is.panel.redraw();
+        }
+        self.island_wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
+    }
+
+/// The widget picker, centred on the main dock's monitor; a second « Add Widgets… » brings it back to the front.
+    fn open_picker(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(p) = &self.picker {
+            overlay::set_focusable(p.panel.hwnd, true);
+            return;
+        }
+        let Some(bar) = self.bars.first() else { return };
+        let Some((work, _)) = overlay::areas(hmonitor(&bar.monitor)) else { return };
+        // The stored layout, modules turned off included: the picker writes it back whole.
+        self.picker_bar = self.edit_bar;
+        let items = match self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)) {
+            Some(b) => self.stored_layout_of(&b.monitor),
+            None => widgets::layout(self.host.db().kv_get("layout").as_deref(), &[]),
+        };
+        let (scale, exclude) = (bar.scale, self.panels_excluded());
+        match picker::Picker::new(event_loop, &mut self.gpus, work, scale, items, self.lang, exclude) {
+            Ok(p) => self.picker = Some(p),
+            Err(e) => eprintln!("lucent-obsidian: widget picker: {e}"),
+        }
+    }
+
+    /// « Ambiance Musique »: ask for the playing cover's palette, or drop it (paused, no cover, setting off).
+    fn sync_ambient(&mut self) {
+        let Some(bar) = self.bars.first() else { return };
+        let m = bar.dock.widgets.data.get("media:state");
+        let thumb = m.get("thumbnail").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let playing = m.get("status").and_then(serde_json::Value::as_str) == Some("Playing");
+        // The floating player always wants it (its glass takes the cover's colours), playing or paused.
+        let wanted = (self.settings.music_ambiance && playing) || self.island.is_some();
+        if !(wanted && !thumb.is_empty()) {
+            if !self.ambient_key.is_empty() {
+                self.ambient_key.clear();
+                self.set_ambient(None);
+            }
+            return;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        thumb.hash(&mut h);
+        let key = format!("ambient:{:x}", h.finish());
+        if key != self.ambient_key {
+            self.ambient_key = key.clone();
+            self.ambient_pal = None;
+            let _ = self.pictures.send((key, thumb.to_string()));
+        } else if self.ambient_pal.is_some() && (self.settings.music_ambiance && playing) != bar.dock.ambient.is_some() {
+            // Same cover, but play / pause flipped: the docks' tint follows without a new decode.
+            self.set_ambient(self.ambient_pal);
+        }
+    }
+
+    fn set_ambient(&mut self, pal: Option<[[f32; 3]; 3]>) {
+        let v = pal.map_or(serde_json::Value::Null, |p| serde_json::json!(p));
+        // The docks only while « Ambiance Musique » plays; the island whenever there is a cover.
+        let playing = self.bars.first().is_some_and(|b| b.dock.widgets.data.get("media:state").get("status").and_then(serde_json::Value::as_str) == Some("Playing"));
+        let dock_pal = pal.filter(|_| self.settings.music_ambiance && playing);
+        let dv = dock_pal.map_or(serde_json::Value::Null, |p| serde_json::json!(p));
+        for bar in &mut self.bars {
+            bar.dock.ambient = dock_pal;
+            if !bar.live() {
+                bar.upload_flat();
+            }
+            bar.dock.widgets.data.apply("ambient:palette", dv.clone());
+            bar.force();
+        }
+        if let Some(is) = &mut self.island {
+            is.apply("ambient:palette", v);
+        }
+        for p in &self.pinned {
+            p.panel.redraw();
+        }
+    }
+
+    /// A widget dropped off the bar at `at` (CSS px in dock `i`): it leaves the layout and floats there.
+    fn float_widget(&mut self, event_loop: &ActiveEventLoop, i: usize, item: widgets::Item, at: (f32, f32)) {
+        let Some(bar) = self.bars.get(i) else { return };
+        let r = bar.to_screen([at.0, at.1, 0.0, 0.0]);
+        let pos = (r[0] as i32, r[1] as i32);
+        let items: Vec<widgets::Item> = self.edit_layout().into_iter().filter(|it| it.instance != item.instance).collect();
+        self.apply_layout(&items);
+        if item.widget == "media" {
+            let db = self.host.db();
+            let _ = db.kv_set(KV_ISLAND, &widgets::layout_json(std::slice::from_ref(&item)));
+            let _ = db.kv_set(island::KV_POS, &serde_json::json!({ "x": pos.0, "y": pos.1 }).to_string());
+            self.island_item = Some(item);
+            self.island = None;
+            let state = self.bars.first().map(|b| b.dock.widgets.data.get("media:state").clone()).unwrap_or_default();
+            self.island_data(event_loop, "media:state", state);
+        } else {
+            self.open_pinned(event_loop, &pinned::Saved { item, pos });
+            self.save_pinned();
+        }
+        self.sync_demand();
+    }
+
+    /// A floating widget closed: it goes back to the end of the bar (its drop falls in).
+    fn dock_widget_back(&mut self, item: widgets::Item) {
+        let mut items = self.edit_layout();
+        if !items.iter().any(|it| it.instance == item.instance) {
+            // Where it was let go: in front of the widget under the card, else at the end.
+            let before = self.bars.iter().find_map(|b| b.dock.drop_before());
+            match before.and_then(|i| items.iter().position(|it| it.instance == i)) {
+                Some(at) => items.insert(at, item),
+                None => items.push(item),
+            }
+        }
+        self.apply_layout(&items);
+        self.update_lures();
+        self.sync_demand();
+    }
+
+    /// Each dock reaches for a floating card carried near it (the liquid neck before it drops back in).
+    fn update_lures(&mut self) {
+        for bar in &mut self.bars {
+            let s = bar.scale as f32;
+            let (l, t) = (bar.window_rect.left as f32, bar.window_rect.top as f32);
+            let lure = self.pinned.iter().map(|p| &p.panel).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
+                let ps = p.scale as f32;
+                [(p.pos.0 as f32 - l) / s, (p.pos.1 as f32 - t) / s, p.card.0 * ps / s, p.card.1 * ps / s]
+            }).find(|r| {
+                let pill = bar.dock.pill();
+                let cx = r[0] + r[2] / 2.0;
+                cx >= pill[0] - 40.0 && cx <= pill[0] + pill[2] + 40.0 && (r[1] + r[3] / 2.0 - (pill[1] + pill[3] / 2.0)).abs() < dock::DROP_REACH
+            });
+            if lure != bar.dock.lure {
+                bar.dock.lure = lure;
+                bar.force();
+            }
+        }
+    }
+
+    /// The centre of this floating card lies on a shown dock capsule (24 px of slack above and below).
+    fn over_dock(&self, p: &panel::Panel) -> bool {
+        let s = p.scale as f32;
+        let c = (p.pos.0 as f32 + p.card.0 * s / 2.0, p.pos.1 as f32 + p.card.1 * s / 2.0);
+        self.bars.iter().filter(|b| b.visible()).any(|b| {
+            let r = b.to_screen(b.dock.pill());
+            let pad = 24.0 * b.scale as f32;
+            c.0 >= r[0] && c.0 <= r[0] + r[2] && c.1 >= r[1] - pad && c.1 <= r[1] + r[3] + pad
+        })
+    }
+
+    /// A widget dragged off the bar: it floats now and its window rides the still-held button (Windows' move loop).
+    fn tear_off(&mut self, event_loop: &ActiveEventLoop, i: usize, cmd: Command) {
+        let count = self.pinned.len();
+        self.command(i, Some(cmd), event_loop);
+        if self.pinned.len() > count {
+            if let Some(p) = self.pinned.last() {
+                overlay::drag_keeping_clip(&p.panel.window);
+            }
+        }
+        if let Some(bar) = self.bars.get_mut(i) {
+            bar.sync_hit(i, &self.watch);
+            bar.redraw();
+        }
+    }
+
+    fn open_pinned(&mut self, event_loop: &ActiveEventLoop, saved: &pinned::Saved) {
+        let Some(size) = self.bars.first().map(|b| b.dock.size) else { return };
+        let exclude = self.panels_excluded();
+        match pinned::Pinned::new(event_loop, &mut self.gpus, saved, &size, self.lang, exclude) {
+            Ok(p) => self.pinned.push(p),
+            Err(e) => eprintln!("lucent-obsidian: pinned widget {}: {e}", saved.item.widget),
+        }
+    }
+
+    fn save_pinned(&self) {
+        let list: Vec<pinned::Saved> = self.pinned.iter().map(|p| p.saved()).collect();
+        if let Err(e) = self.host.db().kv_set(pinned::KV, &pinned::to_json(&list)) {
+            eprintln!("lucent-obsidian: pinned widgets not saved: {e}");
+        }
+    }
+
+    fn pinned_event(&mut self, k: usize, event: WindowEvent) {
+        let redraw = matches!(event, WindowEvent::RedrawRequested);
+        if let pinned::Out::Close = self.pinned[k].event(&event) {
+            let p = self.pinned.remove(k);
+            self.save_pinned();
+            return self.dock_widget_back(p.item);
+        }
+        if matches!(event, WindowEvent::Moved(_)) {
+            self.update_lures();
+        }
+        if !redraw {
+            return;
+        }
+        let Some(bar) = self.bars.first() else { return };
+        // Floating widgets look like the bar: its music colours, and live liquid glass when the bar has it.
+        let theme = bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone());
+        let live = matches!(bar.dock.theme.id.as_str(), "liquid-glass" | "matte-glass");
+        let pin = &mut self.pinned[k];
+        pin.cover = bar.dock.backdrop_thumb();
+        pin.panel.ambient = bar.dock.ambient;
+        // The music widget stays opaque off the bar, no glass behind it.
+        let live = live && pin.item.widget != "media";
+        pin.panel.set_live(live.then(|| format!("pinned-{}", pin.item.instance)));
+        let style = panel::Style { settings: &self.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
+        let frame = self.pinned[k].draw(&style, &bar.dock.widgets.data);
+        let p = &mut self.pinned[k];
+        for a in frame.acts {
+            self.runner.send(a);
+        }
+        for key in frame.icons {
+            match self.icon_cache.get(&key) {
+                Some(mips) => p.panel.set_icon(&key, mips),
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.icons.send(key);
+                    }
+                }
+            }
+        }
+        for (key, src) in frame.pictures {
+            match self.picture_cache.get(&key) {
+                Some((mips, uv)) => p.panel.set_picture(&key, mips, *uv),
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.pictures.send((key, src));
+                    }
+                }
+            }
+        }
+        if frame.moving {
+            p.panel.redraw();
+        }
+        p.wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
+    }
+
+    fn open_floater(&mut self, event_loop: &ActiveEventLoop, saved: &floating::Saved) {
+        match floating::Floater::new(event_loop, &mut self.gpus, saved, self.lang) {
+            Ok(f) => self.floaters.push(f),
+            Err(e) => eprintln!("lucent-obsidian: floating picture {}: {e}", saved.name),
+        }
+    }
+
+    fn save_floaters(&self) {
+        let list: Vec<floating::Saved> = self.floaters.iter().map(|f| f.saved()).collect();
+        if let Err(e) = self.host.db().kv_set("floating_pictures", &floating::to_json(&list)) {
+            eprintln!("lucent-obsidian: floating pictures not saved: {e}");
+        }
+    }
+
+    fn floater_event(&mut self, k: usize, event: WindowEvent) {
+        let redraw = matches!(event, WindowEvent::RedrawRequested);
+        match self.floaters[k].event(&event) {
+            floating::Out::Changed => self.save_floaters(),
+            floating::Out::Close => {
+                // Its copy in widget_media goes with it (an Image widget keeps its own file).
+                let f = self.floaters.remove(k);
+                media::delete(&f.name);
+                return self.save_floaters();
+            }
+            floating::Out::None => {}
+        }
+        if redraw {
+            let Some(bar) = self.bars.first() else { return };
+            let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+            self.floaters[k].draw(&style, &bar.dock.widgets.data);
+        }
+    }
+
+    fn picker_event(&mut self, event: WindowEvent) {
+        let Some(p) = self.picker.as_mut() else { return };
+        match &event {
+            WindowEvent::CloseRequested => {
+                self.picker = None;
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::RedrawRequested => {}
+            WindowEvent::KeyboardInput { event: k, .. } => {
+                let key = (k.state == ElementState::Pressed).then(|| key_in(k, self.mods)).flatten();
+                p.window_event(&event, key);
+                return;
+            }
+            _ => {
+                p.window_event(&event, None);
+                return;
+            }
+        }
+        let Some(bar) = self.bars.first() else { return };
+        let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+        let out = p.draw(&style, &bar.dock.widgets.data, &self.settings.disabled_modules);
+        if out.frame.moving {
+            p.panel.redraw();
+        }
+        for a in out.frame.acts {
+            self.runner.send(a);
+        }
+        // The previews' app icons and covers: from the caches the docks fill, else decoded for both.
+        for key in out.frame.icons {
+            match self.icon_cache.get(&key) {
+                Some(mips) => p.panel.set_icon(&key, mips),
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.icons.send(key);
+                    }
+                }
+            }
+        }
+        for (key, src) in out.frame.pictures {
+            match self.picture_cache.get(&key) {
+                Some((mips, uv)) => p.panel.set_picture(&key, mips, *uv),
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.pictures.send((key, src));
+                    }
+                }
+            }
+        }
+        if let Some(items) = out.layout {
+            self.edit_bar = self.picker_bar;
+            self.apply_layout(&items);
+        }
+        if out.close {
+            self.picker = None;
+        }
+    }
+
+    /// Settings, centred on the main dock's monitor; opened again, it comes to the front (on `tab` if given).
+    fn open_settings(&mut self, event_loop: &ActiveEventLoop, tab: Option<settings::Tab>) {
+        if let Some(p) = &mut self.settings_panel {
+            return p.show_tab(tab);
+        }
+        let Some(bar) = self.bars.first() else { return };
+        let Some((work, _)) = overlay::areas(hmonitor(&bar.monitor)) else { return };
+        let secrets = lucent_core::storage::secrets::names(self.host.db());
+        // Settings is never excluded from capture nor backed by a live capture of the desktop: dwm.exe crashed (udwm.dll
+        // access violation, the whole screen froze) as it opened with that big excluded window over a duplicated output.
+        let scale = bar.scale;
+        match settings::SettingsPanel::new(event_loop, &mut self.gpus, work, scale, self.lang, false, secrets, tab.unwrap_or(settings::Tab::General)) {
+            Ok(p) => self.settings_panel = Some(p),
+            Err(e) => eprintln!("lucent-obsidian: settings: {e}"),
+        }
+    }
+
+    fn settings_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let Some(p) = self.settings_panel.as_mut() else { return };
+        match &event {
+            WindowEvent::CloseRequested => {
+                self.settings_panel = None;
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::RedrawRequested => {}
+            WindowEvent::KeyboardInput { event: k, .. } => {
+                let key = (k.state == ElementState::Pressed).then(|| key_in(k, self.mods)).flatten();
+                p.window_event(&event, key);
+                return;
+            }
+            _ => {
+                p.window_event(&event, None);
+                return;
+            }
+        }
+        if !self.settings.bars_per_screen || self.settings_target > self.bars.len() {
+            self.settings_target = 0;
+        }
+        p.set_screens(self.bars.len(), self.settings_target);
+        let Some(bar) = self.bars.first() else { return };
+        // Editing one screen's bar: its own settings are shown and changed.
+        let edited = match self.settings_target {
+            0 => self.settings.clone(),
+            n => {
+                let mut e = self.settings.clone();
+                if let Some(own) = self.bars[n - 1].monitor.name().and_then(|m| self.screen_settings.get(&m)) {
+                    copy_look(&mut e, own);
+                }
+                e
+            }
+        };
+        let style = panel::Style { settings: &edited, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+        let out = p.draw(&style, &bar.dock.widgets.data);
+        // Its Lucide icons: rasterized once by the icon thread, shared through the cache.
+        for key in &out.frame.icons {
+            match self.icon_cache.get(key) {
+                Some(mips) => p.panel.set_icon(key, mips),
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.icons.send(key.clone());
+                    }
+                }
+            }
+        }
+        for a in out.frame.acts {
+            self.runner.send(a);
+        }
+        if let Some(s) = out.changed {
+            self.apply_for(event_loop, self.settings_target, s);
+        }
+        for cmd in out.cmds {
+            self.settings_do(event_loop, cmd);
+        }
+        if out.close {
+            self.settings_panel = None;
+        }
+    }
+
+    fn settings_do(&mut self, event_loop: &ActiveEventLoop, cmd: settings::Do) {
+        match cmd {
+            settings::Do::Target(n) => {
+                self.settings_target = n;
+                if let Some(p) = &mut self.settings_panel {
+                    p.panel.redraw();
+                }
+            }
+            settings::Do::Picker => {
+                // From Settings, the picker edits the bar picked there.
+                self.edit_bar = self.settings_target;
+                self.open_picker(event_loop)
+            }
+            settings::Do::Wizard => {
+                self.settings_panel = None;
+                self.open_wizard(event_loop);
+            }
+            settings::Do::RestoreTaskbar => {
+                // « Restaurer la barre des tâches maintenant »: back at once, and kept until changed in Settings.
+                self.taskbar = None;
+                let mut s = self.settings.clone();
+                s.taskbar_mode = "native".into();
+                self.apply_settings(event_loop, s, true);
+                if let Err(e) = self.sync_bars(event_loop) {
+                    self.error = Some(e);
+                    self.quit(event_loop, concat!("main.rs:", line!()));
+                }
+            }
+            settings::Do::Quit => self.quit(event_loop, concat!("main.rs:", line!())),
+            settings::Do::Install(path) => {
+                // The installer starts from `main` once the taskbar is back and the mutex is released.
+                lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {}", path.display()));
+                self.install = Some(path);
+                self.quit(event_loop, concat!("main.rs:", line!()));
+            }
+            settings::Do::ResetHistory => self.automations.reset_history(),
+            settings::Do::Test(rule) => {
+                let Some(bar) = self.bars.first() else { return };
+                let playing = widgets::data::text(bar.dock.widgets.data.get("media:state"), "status") == "Playing";
+                if let Some((t, line)) = automations::test(rule, &self.settings, self.lang, playing, chrono::Local::now()) {
+                    self.toast(event_loop, t);
+                    if let Some(p) = &mut self.settings_panel {
+                        p.note_test(rule, line);
+                    }
+                }
+            }
+            settings::Do::Layout(items) => self.apply_layout(&items),
+        }
+    }
+
+    /// New settings from Settings (`save`: written shortly, a slider drag is one write) or from a widget (saved
+    /// already): every dock, panel and service follows at once, nothing restarts.
+    fn apply_settings(&mut self, event_loop: &ActiveEventLoop, new: Settings, save: bool) {
+        if save {
+            self.remember();
+        }
+        let old = std::mem::replace(&mut self.settings, new.clone());
+        if new.launch_at_login != old.launch_at_login {
+            set_autostart(new.launch_at_login);
+        }
+        if new.music_ambiance != old.music_ambiance {
+            self.ambient_key.clear();
+            self.set_ambient(None);
+            self.sync_ambient();
+        }
+        // The diagnostics trail: whitelisted values, other keys by name only.
+        lucent_core::diagnostics::settings_saved(&old, &new);
+        // A command-line override (--theme, --frost, --lang) lasts until Settings changes that setting.
+        if new.theme != old.theme {
+            self.options.theme = None;
+        }
+        if new.glass_frost_level != old.glass_frost_level {
+            self.options.frost = None;
+        }
+        if new.language != old.language {
+            self.options.lang = None;
+        }
+        if save {
+            self.settings_save = Some(Instant::now() + Duration::from_millis(250));
+        }
+        self.host.set_settings(new.clone());
+
+        let lang = Lang::parse(&new.language);
+        if lang != self.lang {
+            self.lang = lang;
+            for bar in &mut self.bars {
+                bar.renderer.set_locale(lang.code());
+            }
+            if let Some(is) = &mut self.island {
+                is.panel.set_locale(lang);
+            }
+            // The picker's names and search are in the old language: it opens again in the new one.
+            self.picker = None;
+            if let Some(p) = &mut self.settings_panel {
+                p.set_locale(lang);
+            }
+            if let Some(w) = &mut self.wizard {
+                w.panel.set_locale(lang);
+            }
+        }
+        if new.start_button_image_path != old.start_button_image_path {
+            self.media = new.start_button_image_path.as_deref().and_then(start_media);
+            self.media_due = self.media.as_ref().filter(|m| m.frames.len() > 1).map(|m| Instant::now() + m.frames[0].1);
+            for bar in &mut self.bars {
+                bar.dock.media = self.media.clone();
+                bar.dock.media_frame = 0;
+                if let Some(m) = &self.media {
+                    bar.renderer.set_media(m.w, m.h, &m.frames[0].0);
+                }
+            }
+        }
+        if new.disabled_modules != old.disabled_modules {
+            self.layout = widgets::layout(self.host.db().kv_get("layout").as_deref(), &new.disabled_modules);
+        }
+
+        let body = if self.options.test_pill { Body::Pure } else { dock::body_of(&new, dxgi_capture::live_supported()) };
+        let rebuild = body != self.body || new.capture_visible != old.capture_visible || new.dock_all_monitors != old.dock_all_monitors || new.glass_all_monitors != old.glass_all_monitors;
+        // « Visible dans les captures » / « Mode clair » with the same docks: switch the glass in place. Rebuilding the
+        // windows flashed the bar and dropped the open Start menu.
+        let same_docks = new.dock_all_monitors == old.dock_all_monitors && new.glass_all_monitors == old.glass_all_monitors;
+        let swappable = |b: Body| matches!(b, Body::Live | Body::Solid);
+        let rebuild = rebuild && !(same_docks && swappable(body) && swappable(self.body) && !self.bars.is_empty());
+        if !rebuild && (body != self.body || new.capture_visible != old.capture_visible) {
+            self.swap_glass(body);
+        }
+        if rebuild {
+            // Live glass on / off, snapshot mode, the monitors with a dock: new windows and a new capture.
+            if body != Body::Live && self.capture_started {
+                graphics::configure(None, false, false, false);
+            }
+            self.body = body;
+            // A Start menu switch (« Visible dans les captures », « Mode clair ») rebuilds the docks: its menu opens
+            // again on the new one instead of vanishing under the click.
+            let menus: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.widgets.menu_open()).collect();
+            let data = self.bars.first_mut().map(|b| std::mem::take(&mut b.dock.widgets.data));
+            self.bars.clear();
+            if let Err(e) = self.sync_bars(event_loop) {
+                self.error = Some(e);
+                return self.quit(event_loop, concat!("main.rs:", line!()));
+            }
+            self.seed_bars(data);
+            for i in menus {
+                if let Some(bar) = self.bars.get_mut(i) {
+                    bar.dock.toggle_start();
+                    bar.sync_hit(i, &self.watch);
+                    bar.redraw();
+                }
+            }
+        } else {
+            let apps = new.apps_max != old.apps_max || new.app_order != old.app_order || new.apps_scope != old.apps_scope;
+            let n_bars = self.bars.len();
+            for i in 0..self.bars.len() {
+                let own = self.settings_for(&self.bars[i].monitor);
+                let bar = &mut self.bars[i];
+                // A screen with its own look may need another body (a matte theme over live glass).
+                let shared = if i > 0 && self.body == Body::Live && (self.options.snapshot || new.capture_visible || !new.glass_all_monitors) { Body::Solid } else { self.body };
+                let was = bar.body;
+                bar.body = own_body(shared, &own);
+                // The main bar left (or came back to) live glass on its own: its capture follows.
+                if i == 0 && was != bar.body && self.body == Body::Live && self.capture_started {
+                    let extras = n_bars > 1 && !self.options.snapshot && !new.capture_visible && new.glass_all_monitors;
+                    graphics::configure(Some(bar.hwnd.0 as isize), bar.body == Body::Live, self.options.snapshot || new.capture_visible, extras);
+                }
+                bar.dock.apply_settings(own, lang);
+                if new.disabled_modules != old.disabled_modules || new.bars_per_screen != old.bars_per_screen {
+                    let l = self.layout_of(&self.bars[i].monitor);
+                    self.bars[i].dock.reload_layout(l);
+                }
+                let bar = &mut self.bars[i];
+                let load = if apps { bar.dock.set_apps(self.apps.clone()) } else { Vec::new() };
+                let base = bar.base;
+                bar.layout(base);
+                if !bar.live() {
+                    bar.upload_flat();
+                }
+                for key in load {
+                    self.want_icon(i, key);
+                }
+            }
+            // With a bar per screen, a screen's own edge may have moved: the watcher always hears it.
+            if new.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.game_mode, new.desktop_only, &new.position, new.fullscreen_dwell_reveal) != (old.auto_hide_dock, old.hide_on_fullscreen, old.game_mode, old.desktop_only, &old.position, old.fullscreen_dwell_reveal) {
+                // A dock slid away while auto-hide goes off comes back now (desktop-only: the watcher decides).
+                if !new.auto_hide_dock && !new.desktop_only {
+                    for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
+                        bar.auto_hidden = false;
+                        bar.dock.set_hidden(false);
+                        if !bar.full {
+                            bar.show();
+                        }
+                    }
+                }
+                self.sync_watch();
+            }
+            self.sync_bands();
+        }
+        if (new.win_key_menu, new.alt_tab) != (old.win_key_menu, old.alt_tab) {
+            self.sync_keys();
+            if !new.alt_tab {
+                self.switcher = None;
+            }
+        }
+        if (&new.window_animation_style, &new.window_animation_speed, new.macos_window_animation) != (&old.window_animation_style, &old.window_animation_speed, old.macos_window_animation) {
+            genie::set_style(&new.window_animation_style, &new.window_animation_speed);
+            genie::set_title_bar_hook(new.macos_window_animation);
+        }
+        // Only while this run manages the taskbar (`--hide-taskbar`): given back, then taken in the new mode.
+        if new.taskbar_mode != old.taskbar_mode && self.taskbar.is_some() {
+            self.taskbar = None;
+            self.taskbar = shell::TaskbarGuard::arm(&new.taskbar_mode);
+            if let Some(t) = &mut self.taskbar {
+                t.apply();
+            }
+            if let Err(e) = self.sync_bars(event_loop) {
+                self.error = Some(e);
+                return self.quit(event_loop, concat!("main.rs:", line!()));
+            }
+        }
+        if !same(&new.providers, &old.providers) || !same(&new.prayer, &old.prayer) || new.simulation != old.simulation {
+            self.runner.send(Act::RefreshAll);
+        }
+        if !same(&new.prayer, &old.prayer) {
+            self.prayer_alerts(event_loop);
+        }
+        if !same(&new.automations, &old.automations) {
+            self.calendar_alerts(event_loop, None);
+        }
+        if let Some(p) = &self.picker {
+            p.panel.redraw();
+        }
+        if let Some(p) = &self.settings_panel {
+            p.panel.redraw();
+        }
+        if let Some(w) = &self.wizard {
+            w.panel.redraw();
+        }
+    }
+
+    /// The Setup Wizard, centred on the main dock's monitor.
+    fn open_wizard(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(w) = &self.wizard {
+            return overlay::set_focusable(w.panel.hwnd, true);
+        }
+        let Some(bar) = self.bars.first() else { return };
+        let Some((work, _)) = overlay::areas(hmonitor(&bar.monitor)) else { return };
+        let (scale, exclude) = (bar.scale, self.panels_excluded());
+        match wizard::Wizard::new(event_loop, &mut self.gpus, work, scale, self.lang, exclude) {
+            Ok(w) => self.wizard = Some(w),
+            Err(e) => eprintln!("lucent-obsidian: setup wizard: {e}"),
+        }
+    }
+
+    fn wizard_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let Some(w) = self.wizard.as_mut() else { return };
+        match &event {
+            WindowEvent::CloseRequested => {
+                self.wizard = None;
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::RedrawRequested => {}
+            WindowEvent::KeyboardInput { event: k, .. } => {
+                let key = (k.state == ElementState::Pressed).then(|| key_in(k, self.mods)).flatten();
+                w.window_event(&event, key);
+                return;
+            }
+            _ => {
+                w.window_event(&event, None);
+                return;
+            }
+        }
+        let Some(bar) = self.bars.first() else { return };
+        let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+        let out = w.draw(&style, &bar.dock.widgets.data);
+        if out.frame.moving {
+            w.panel.redraw();
+        }
+        for a in out.frame.acts {
+            self.runner.send(a);
+        }
+        if let Some(s) = out.changed {
+            self.apply_settings(event_loop, s, true);
+        }
+        if let Some(items) = out.layout {
+            self.apply_layout(&items);
+        }
+        if out.close {
+            self.wizard = None;
+        }
+    }
+
+    /// The settings as they are, to lucent.db; a setting still overridden from the command line keeps its stored value.
+    fn save_settings(&mut self) {
+        self.settings_save = None;
+        let mut s = self.settings.clone();
+        let stored = Settings::load(self.host.db());
+        if self.options.theme.is_some() {
+            s.theme = stored.theme.clone();
+        }
+        if self.options.frost.is_some() {
+            s.glass_frost_level = stored.glass_frost_level;
+        }
+        if self.options.lang.is_some() {
+            s.language = stored.language.clone();
+        }
+        if let Err(e) = s.save(self.host.db()) {
+            eprintln!("lucent-obsidian: settings: {e}");
+        }
+    }
+
+    /// Profiles: save the current setup, switch to another one (written back, then applied live: settings, widgets,
+    /// dock and Start pins, Start folders), rename or delete. The docks get the new list as `profiles`.
+    fn profile(&mut self, op: widgets::act::ProfileOp, event_loop: &ActiveEventLoop) {
+        use lucent_core::storage::profiles::{self, Profiles};
+        use widgets::act::ProfileOp;
+        // Settings are saved 250 ms after a change: write them now so the snapshot has them.
+        if let Err(e) = self.settings.save(self.host.db()) {
+            eprintln!("lucent-obsidian: settings: {e}");
+        }
+        let mut ps = Profiles::load(self.host.db());
+        let mut switched = false;
+        match op {
+            ProfileOp::New => {
+                let base = if self.lang == Lang::Fr { "Profil" } else { "Profile" };
+                let name = ps.free_name(base);
+                ps.upsert(profiles::snapshot(self.host.db(), &name));
+                ps.active = Some(name);
+            }
+            ProfileOp::Switch(name) => {
+                let Some(target) = ps.list.iter().find(|p| p.name == name).cloned() else { return };
+                // What changed since the last switch stays in the profile being left.
+                if let Some(a) = ps.active.clone() {
+                    ps.upsert(profiles::snapshot(self.host.db(), &a));
+                }
+                if let Err(e) = profiles::restore(self.host.db(), &target) {
+                    eprintln!("lucent-obsidian: profile: {e}");
+                    return;
+                }
+                ps.active = Some(name);
+                switched = true;
+            }
+            ProfileOp::Delete(name) => ps.remove(&name),
+            ProfileOp::Rename(old, new) => {
+                ps.rename(&old, &new);
+            }
+        }
+        if let Err(e) = ps.save(self.host.db()) {
+            eprintln!("lucent-obsidian: profiles: {e}");
+        }
+        if switched {
+            let db = self.host.db();
+            let new = Settings::load(db);
+            let items = widgets::layout(db.kv_get("layout").as_deref(), &[]);
+            let start: Option<Vec<serde_json::Value>> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
+            apps_enum::load_pins(db);
+            self.apply_settings(event_loop, new, false);
+            self.edit_bar = 0;
+            self.apply_layout(&items);
+            self.set_start_list(start);
+            for k in profiles::NOTE_KEYS {
+                self.runner.send(Act::LoadNote(k.into()));
+            }
+            for bar in &mut self.bars {
+                bar.force();
+            }
+        }
+        self.runner.send(Act::LoadProfiles);
+    }
+
+    /// Save a layout from the picker and show it on every dock at once (no restart).
+    fn apply_layout(&mut self, items: &[widgets::Item]) {
+        self.remember();
+        // Widgets that join the bar drop into it (the melt in reverse).
+        let before = self.edit_layout();
+        let added: Vec<String> = items.iter().filter(|it| !before.iter().any(|o| o.instance == it.instance)).map(|it| it.instance.clone()).collect();
+        // A module turned off in Settings that was just added (found by the gallery's search) is on again.
+        let stored = widgets::layout(self.host.db().kv_get("layout").as_deref(), &[]);
+        let on_again = |m: &String| items.iter().any(|it| it.widget == *m && !stored.iter().any(|o| o.instance == it.instance));
+        if self.settings.disabled_modules.iter().any(on_again) {
+            self.settings.disabled_modules.retain(|m| !on_again(m));
+            self.save_settings();
+        }
+        let json = widgets::layout_json(items);
+        // One screen's own layout, or the shared one.
+        let key = self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)).and_then(|b| self.layout_key(&b.monitor)).unwrap_or_else(|| "layout".into());
+        if let Err(e) = self.host.db().kv_set(&key, &json) {
+            eprintln!("lucent-obsidian: layout: {e}");
+        }
+        if key == "layout" {
+            self.layout = widgets::layout(Some(&json), &self.settings.disabled_modules);
+        }
+        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
+        for (bar, l) in self.bars.iter_mut().zip(layouts) {
+            bar.dock.reload_layout(l);
+            if let [one] = added.as_slice() {
+                bar.dock.widget_added(one);
+            }
+            bar.sync_capture();
+            bar.force();
+        }
+    }
+
+    /// Where toasts stack: on the main dock's capsule, away from its screen edge.
+    fn toast_anchor(&self) -> Option<toast::Anchor> {
+        let bar = self.bars.first()?;
+        let p = bar.to_screen(bar.dock.pill());
+        let mid = (bar.monitor_rect.top + bar.monitor_rect.bottom) as f32 / 2.0;
+        let up = p[1] + p[3] / 2.0 > mid;
+        Some(toast::Anchor { center_x: (p[0] + p[2] / 2.0) as i32, edge_y: if up { p[1] } else { p[1] + p[3] } as i32, up, scale: bar.scale })
+    }
+
+    /// Show a toast. Under « Ne pas déranger » only system ones; none over a fullscreen app.
+    fn toast(&mut self, event_loop: &ActiveEventLoop, t: toast::Toast) {
+        let Some(bar) = self.bars.first() else { return };
+        if bar.full || (bar.dock.settings.do_not_disturb && !t.is_system()) {
+            return;
+        }
+        let Some(anchor) = self.toast_anchor() else { return };
+        let exclude = self.panels_excluded();
+        if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {
+            eprintln!("lucent-obsidian: toast: {e}");
+        }
+    }
+
+    fn toast_event(&mut self, id: WindowId, event: WindowEvent) {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.toasts.window_event(id, &event);
+            return;
+        }
+        let Some(bar) = self.bars.first() else { return };
+        let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+        let frame = self.toasts.draw(id, &style);
+        for a in frame.acts {
+            self.runner.send(a);
+        }
+        if frame.moving {
+            self.toasts.redraw(id);
+        }
+    }
+
+    /// `--demo-toasts`: one of each look, in the real strings; four, so the oldest leaves (three at most). The last
+    /// one lasts 45 s: time to check that hovering it holds it.
+    fn demo_toasts(&mut self, event_loop: &ActiveEventLoop) {
+        use lucent_core::i18n::{ui, ui_fill};
+        use toast::{Toast, ToastAction};
+        let l = self.lang;
+        let renewal = Toast {
+            action_label: Some(ui(l, "toast.renewal.keep").into()),
+            action: Some(ToastAction::Dismiss),
+            secondary_label: Some(ui(l, "toast.renewal.cancel").into()),
+            secondary_action: Some(ToastAction::Dismiss),
+            ..Toast::new("demo-renewal", "renewal", ui_fill(l, "toast.renewal.title", &[("title", "Netflix"), ("day", ui(l, "fmt.tomorrow"))]), Some(ui(l, "toast.renewal.prompt").into()))
+        };
+        for t in [
+            Toast::new("demo-usb", "success", ui(l, "usb.safe"), Some("KINGSTON (E:)".into())).lasting(6000),
+            Toast::new("demo-prayer", "prayer", ui_fill(l, "prayer.toast.now", &[("name", ui(l, "prayer.maghrib")), ("time", "17:20")]), Some("Paris".into())).lasting(9000),
+            renewal.lasting(12_000),
+            Toast::new("demo-failed", "warning", ui_fill(l, "sysmenu.failed", &[("action", "volume")]), Some("no audio device".into())).lasting(45_000),
+        ] {
+            self.toast(event_loop, t);
+        }
+    }
+
+    /// Events that end in a toast: failures, eject results, prayer times, AI quotas, calendar rules, revenue.
+    fn automate(&mut self, event_loop: &ActiveEventLoop, topic: &str, v: &serde_json::Value) {
+        let Some(bar) = self.bars.first() else { return };
+        if let Some(t) = automations::from_event(topic, v, bar.dock.widgets.data.get("usb"), self.lang) {
+            return self.toast(event_loop, t);
+        }
+        // Music starting inside a meeting's window pauses it too (the dock's media state is applied after this).
+        if topic == "media:state" {
+            let was = widgets::data::text(bar.dock.widgets.data.get("media:state"), "status") == "Playing";
+            if !was && widgets::data::text(v, "status") == "Playing" {
+                self.calendar_alerts(event_loop, None);
+            }
+            return;
+        }
+        let Some(id) = topic.strip_prefix("provider:") else { return };
+        // The dock has the data now (it is applied after this): read it from the event.
+        let data = v.get("data").cloned().unwrap_or_default();
+        match id {
+            "prayer" => {
+                self.prayer_due = None;
+                return self.prayer_alerts_from(event_loop, data);
+            }
+            "calendar" => return self.calendar_alerts(event_loop, Some(data)),
+            _ if data.is_null() => return,
+            _ => {}
+        }
+        let settings = bar.dock.settings.clone();
+        let now = chrono::Local::now();
+        let revenue = self.automations.revenue(id, &data, &settings, self.lang, now.timestamp_millis());
+        for t in self.automations.ai(id, &data, &settings, self.lang, now).into_iter().chain(revenue) {
+            self.toast(event_loop, t);
+        }
+    }
+
+    /// The pre-meeting pause and renewal reminders on the calendar feed (`data`, else the dock's copy), and a wake-up
+    /// for the next event entering a window.
+    fn calendar_alerts(&mut self, event_loop: &ActiveEventLoop, data: Option<serde_json::Value>) {
+        let Some(bar) = self.bars.first() else { return };
+        let data = data.unwrap_or_else(|| bar.dock.widgets.data.provider("calendar").get("data").cloned().unwrap_or_default());
+        let playing = widgets::data::text(bar.dock.widgets.data.get("media:state"), "status") == "Playing";
+        let settings = bar.dock.settings.clone();
+        let now = chrono::Local::now();
+        let out = self.automations.calendar(&data, &settings, self.lang, playing, now);
+        self.calendar_due = out.next.and_then(|n| (n - now).to_std().ok()).map(|d| Instant::now() + d);
+        if out.pause {
+            self.runner.send(Act::Media(lucent_core::win32::media_smtc::MediaCommand::Pause));
+        }
+        for t in out.toasts {
+            self.toast(event_loop, t);
+        }
+    }
+
+    fn prayer_alerts(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(bar) = self.bars.first() else { return };
+        let data = bar.dock.widgets.data.provider("prayer").get("data").cloned().unwrap_or_default();
+        self.prayer_alerts_from(event_loop, data);
+    }
+
+    /// Prayer alerts due now, and a wake-up for the next one (no timer while none is set).
+    fn prayer_alerts_from(&mut self, event_loop: &ActiveEventLoop, data: serde_json::Value) {
+        let Some(bar) = self.bars.first() else { return };
+        let settings = bar.dock.settings.clone();
+        let now = chrono::Local::now();
+        let (toasts, next) = self.automations.prayer(&data, &settings, self.lang, now);
+        self.prayer_due = next.and_then(|n| (n - now).to_std().ok()).map(|d| Instant::now() + d);
+        for (t, adhan) in toasts {
+            // PrayerScheduler: the Windows notification and the chime stay silent under « Ne pas déranger ».
+            if !settings.do_not_disturb {
+                if settings.prayer.native_toasts {
+                    lucent_core::win32::notify::toast(&t.title, t.subtitle.as_deref().unwrap_or_default());
+                }
+                if settings.prayer.chime && adhan {
+                    lucent_core::win32::notify::chime();
+                }
+            }
+            self.toast(event_loop, t);
+        }
+    }
+
+    /// The dock is on screen: now the taskbar may go (never before: a dock that never came up must not leave a PC
+    /// with neither). The docks then move down onto the space it freed.
+    fn on_first_show(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(t) = self.taskbar.as_mut().filter(|t| !t.applied()) else { return };
+        t.apply();
+        if let Err(e) = self.sync_bars(event_loop) {
+            self.error = Some(e);
+            self.quit(event_loop, concat!("main.rs:", line!()));
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // Re-points the Run value at this exe on every start (a moved build keeps launching).
+        static AUTOSTART: std::sync::Once = std::sync::Once::new();
+        AUTOSTART.call_once(|| set_autostart(self.settings.launch_at_login));
+        static UPDATES: std::sync::Once = std::sync::Once::new();
+        UPDATES.call_once(|| {
+            self.rt.spawn(update::watch(self.host.clone()));
+        });
+        if !self.bars.is_empty() {
+            return;
+        }
+        if let Err(err) = self.sync_bars(event_loop) {
+            self.error = Some(err);
+            self.quit(event_loop, concat!("main.rs:", line!()));
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Frame(label) => {
+                if let Some(p) = self.pinned.iter_mut().find(|p| p.panel.live.as_deref() == Some(label.as_str())) {
+                    p.panel.on_frame();
+                    return;
+                }
+                if label == SETTINGS_GLASS {
+                    if let Some(p) = &mut self.settings_panel {
+                        p.panel.on_frame();
+                    }
+                    return;
+                }
+                if label == island::LABEL {
+                    if let Some(is) = &mut self.island {
+                        is.panel.on_frame();
+                    }
+                    return;
+                }
+                let Some(i) = self.bars.iter().position(|b| b.label == label) else { return };
+                self.bars[i].on_frame();
+            }
+            UserEvent::Cursor(i, x, y) => {
+                let Some(bar) = self.bars.get_mut(i) else { return };
+                bar.cursor = (x, y);
+                let p = bar.cursor_local();
+                bar.dock.pointer_move(p);
+                if let Some(cmd) = bar.dock.tear_off() {
+                    return self.tear_off(event_loop, i, cmd);
+                }
+                let bar = &mut self.bars[i];
+                bar.window.set_cursor(if bar.dock.resize_cursor() { winit::window::CursorIcon::EwResize } else { winit::window::CursorIcon::Default });
+                bar.sync_hit(i, &self.watch);
+                bar.redraw();
+            }
+            UserEvent::Dismiss(i) => {
+                let Some(bar) = self.bars.get_mut(i) else { return };
+                if bar.dock.dismiss() {
+                    bar.sync_hit(i, &self.watch);
+                    bar.redraw();
+                }
+            }
+            UserEvent::Apps(list) => {
+                self.apps = list;
+                for bar in &mut self.bars {
+                    for key in bar.dock.set_apps(self.apps.clone()) {
+                        match self.icon_cache.get(&key) {
+                            Some(mips) => {
+                                let layer = bar.dock.icons.assign(&key);
+                                bar.renderer.set_icon(layer, mips);
+                            }
+                            None => {
+                                if self.requested.insert(key.clone()) {
+                                    let _ = self.icons.send(key);
+                                }
+                            }
+                        }
+                    }
+                    // The first list sizes the pill: a live dock still waiting for its first frame needs that rect.
+                    bar.sync_capture();
+                    bar.redraw();
+                }
+            }
+            UserEvent::Icon(key, mips) => {
+                self.requested.remove(&key);
+                if let Some(mips) = mips {
+                    for bar in &mut self.bars {
+                        let layer = bar.dock.icons.assign(&key);
+                        bar.renderer.set_icon(layer, &mips);
+                        bar.force();
+                    }
+                    if let Some(s) = &mut self.switcher {
+                        s.panel.set_icon(&key, &mips);
+                        s.panel.redraw();
+                    }
+                    if let Some(p) = &mut self.picker {
+                        p.panel.set_icon(&key, &mips);
+                        p.panel.redraw();
+                    }
+                    for p in &mut self.pinned {
+                        p.panel.set_icon(&key, &mips);
+                        p.panel.redraw();
+                    }
+                    if let Some(p) = &mut self.settings_panel {
+                        p.panel.set_icon(&key, &mips);
+                        p.panel.redraw();
+                    }
+                    self.icon_cache.insert(key, mips);
+                }
+            }
+            UserEvent::Picture(key, pic) => {
+                self.requested.remove(&key);
+                if let Some((mips, uv)) = pic {
+                    if key.starts_with("island-") {
+                        if let Some(is) = &mut self.island {
+                            is.panel.set_picture(&key, &mips, uv);
+                            is.panel.redraw();
+                        }
+                        return;
+                    }
+                    for bar in &mut self.bars {
+                        let layer = bar.dock.pictures.assign(&key, uv);
+                        bar.renderer.set_picture(layer, &mips);
+                        bar.force();
+                    }
+                    if let Some(p) = &mut self.picker {
+                        p.panel.set_picture(&key, &mips, uv);
+                        p.panel.redraw();
+                    }
+                    for p in &mut self.pinned {
+                        p.panel.set_picture(&key, &mips, uv);
+                        p.panel.redraw();
+                    }
+                    // The renderer holds 4 layers: older decodes are dropped (a new cover decodes again).
+                    if self.picture_cache.len() >= lucent_render::PICTURE_LAYERS as usize {
+                        self.picture_cache.clear();
+                    }
+                    self.picture_cache.insert(key, (mips, uv));
+                }
+            }
+            UserEvent::PictureFrames(key, frames) => {
+                let due = Instant::now() + frames[0].1;
+                self.anims.insert(key, (frames, 0, due));
+            }
+            UserEvent::Shell(shell::Event::Quit) => self.quit(event_loop, concat!("main.rs:", line!())),
+            UserEvent::Shell(shell::Event::TaskbarRecreated) => {
+                if let Some(t) = &self.taskbar {
+                    t.explorer_restarted();
+                }
+            }
+            UserEvent::Shell(shell::Event::Foreground) => {
+                switcher::note_foreground();
+                self.watch.poke();
+            }
+            UserEvent::Watch(e) => self.on_watch(e, event_loop),
+            UserEvent::Data(topic, v) if topic == "settings" => {
+                // A widget changed a setting (Focus, prayer bells, the Start picture), already saved. Only the keys
+                // widgets write are taken: the rest may carry command-line overrides (--theme, --frost) or a Settings
+                // change not written yet.
+                if let Ok(w) = serde_json::from_value::<Settings>(v) {
+                    let mut s = self.settings.clone();
+                    s.do_not_disturb = w.do_not_disturb;
+                    s.prayer.alerts = w.prayer.alerts;
+                    s.prayer.reminder_minutes = w.prayer.reminder_minutes;
+                    s.start_button_image_path = w.start_button_image_path;
+                    // The Start menu's switches (`Act::Flag`).
+                    s.clear_mode = w.clear_mode;
+                    s.music_ambiance = w.music_ambiance;
+                    s.glass_bulge = w.glass_bulge;
+                    s.capture_visible = w.capture_visible;
+                    // Search answers (`Act::Tweak`): dock settings said in words.
+                    s.size = w.size;
+                    s.dock_radius = w.dock_radius;
+                    s.accent = w.accent;
+                    s.theme = w.theme;
+                    s.glass_frost_level = w.glass_frost_level;
+                    s.glass_refraction = w.glass_refraction;
+                    s.auto_hide_dock = w.auto_hide_dock;
+                    s.sound_wave = w.sound_wave;
+                    s.show_lyrics = w.show_lyrics;
+                    s.app_icons = w.app_icons;
+                    s.game_mode = w.game_mode;
+                    self.apply_settings(event_loop, s, false);
+                }
+            }
+            UserEvent::Data(topic, v) if topic == "toast" => match serde_json::from_value::<toast::Toast>(v) {
+                Ok(t) => self.toast(event_loop, t),
+                Err(e) => eprintln!("lucent-obsidian: toast: {e}"),
+            },
+            UserEvent::Data(topic, v) if topic == "update:install" => {
+                if let Some(path) = v.as_str() {
+                    lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {path}"));
+                    self.install = Some(std::path::PathBuf::from(path));
+                    self.quit(event_loop, concat!("main.rs:", line!()));
+                }
+            }
+            UserEvent::Data(topic, _) if topic == "open:games" => self.open_settings(event_loop, Some(settings::Tab::Gaming)),
+            UserEvent::Data(topic, v) if topic == "game:boosted" => {
+                self.boosted_at = Some(Instant::now());
+                // Straight to the cards: `toast` holds back behind a fullscreen app, and that is the game.
+                if let Some(anchor) = self.toast_anchor().filter(|_| !self.settings.do_not_disturb) {
+                    let size = widgets::format::gb(self.lang, v.as_f64().unwrap_or(0.0) / (1u64 << 30) as f64);
+                    let (title, line) = if self.lang == Lang::Fr { ("Mode gaming optimisé", format!("Mémoire libérée : {size}")) } else { ("Gaming mode optimized", format!("Memory freed: {size}")) };
+                    let exclude = self.panels_excluded();
+                    let t = toast::Toast::new("game-boost", "success", title, Some(line));
+                    if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {
+                        eprintln!("lucent-obsidian: toast: {e}");
+                    }
+                }
+            }
+            UserEvent::Data(topic, _) if topic == "shelf:dragged" => {
+                for bar in &mut self.bars {
+                    bar.dock.widgets.input.pointer_up(Button::Left, (-1.0, -1.0));
+                    bar.redraw();
+                }
+            }
+            UserEvent::Data(topic, v) if topic == "widget:add" => {
+                // From the search: the picker's « + », at the end of the dock in the widget's default size.
+                let Some(d) = v.as_str().and_then(picker::def) else { return };
+                let mut items = self.edit_layout();
+                let instance = format!("{}-{:x}", d.id, chrono::Utc::now().timestamp_millis());
+                let item = widgets::Item { instance, widget: d.id.into(), span: picker::span_of(picker::default_span(d)) };
+                if d.id == "apps" { items.insert(0, item) } else { items.push(item) }
+                self.apply_layout(&items);
+            }
+            UserEvent::Data(topic, v) if topic == "float:add" => {
+                // A new floating picture, centred on the main dock's monitor.
+                let Some(name) = v.as_str() else { return };
+                let Some((work, _)) = self.bars.first().and_then(|b| overlay::areas(hmonitor(&b.monitor))) else { return };
+                let pos = ((work.left + work.right) / 2 - 120, (work.top + work.bottom) / 2 - 120);
+                self.open_floater(event_loop, &floating::Saved { name: name.into(), pos, h: 240.0 });
+                self.save_floaters();
+            }
+            UserEvent::Ambient(key, pal) => {
+                if key == self.ambient_key {
+                    self.ambient_pal = pal;
+                    self.set_ambient(pal);
+                }
+            }
+            UserEvent::Data(topic, v) => {
+                if topic == "lyrics" {
+                    if let Some(is) = &mut self.island {
+                        is.apply(&topic, v.clone());
+                    }
+                    // The widest media tile on the bar shows them too.
+                    for bar in &mut self.bars {
+                        if bar.dock.widgets.data.apply(&topic, v.clone()) {
+                            bar.redraw();
+                        }
+                    }
+                    return;
+                }
+                // The mixer too: the wheel over the floating player sets the playing app's volume.
+                if topic == "media:state" || topic == "mixer" {
+                    self.island_data(event_loop, &topic, v.clone());
+                }
+                self.automate(event_loop, &topic, &v);
+                let mut changed = false;
+                for bar in &mut self.bars {
+                    if bar.dock.widgets.data.apply(&topic, v.clone()) {
+                        changed = true;
+                        if bar.visible() {
+                            bar.redraw();
+                        }
+                    }
+                }
+                // The picker's previews and Settings read the main dock's data (an identical frame is never presented).
+                if changed {
+                    for p in &self.pinned {
+                        p.panel.redraw();
+                    }
+                }
+                if let Some(p) = self.picker.as_ref().filter(|_| changed) {
+                    p.panel.redraw();
+                }
+                if let Some(p) = self.settings_panel.as_ref().filter(|_| changed) {
+                    p.panel.redraw();
+                }
+                if topic == "media:state" {
+                    self.sync_ambient();
+                }
+            }
+            UserEvent::WinKey(press) => self.on_win_key(press),
+            UserEvent::AltTab(key, wins, at) => self.on_alt_tab(event_loop, key, wins, at),
+            UserEvent::DragHover(hwnd, at) => {
+                let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
+                let window = at.and_then(|(x, y)| bar.dock.drag_hover_window((x as f32 / bar.scale as f32, y as f32 / bar.scale as f32)));
+                match (window, &mut self.drag_hover) {
+                    (None, _) => self.drag_hover = None,
+                    (Some(w), Some((h, since, done))) if *h == w => {
+                        // Held over the same icon: the app comes forward once, the drag stays in the hand.
+                        if !*done && since.elapsed() >= Duration::from_millis(600) {
+                            *done = true;
+                            let hwnd = windows::Win32::Foundation::HWND(w as isize as *mut core::ffi::c_void);
+                            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() } {
+                                lucent_core::win32::apps_enum::restore_window(hwnd);
+                            }
+                            lucent_core::win32::apps_enum::focus(hwnd);
+                        }
+                    }
+                    (Some(w), _) => self.drag_hover = Some((w, Instant::now(), false)),
+                }
+            }
+            UserEvent::Drop(hwnd, x, y, what) => {
+                let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
+                if !bar.dock.widgets.items.iter().any(|it| it.widget == "shelf") {
+                    return;
+                }
+                let p = (x as f32 / bar.scale as f32, y as f32 / bar.scale as f32);
+                let w = &bar.dock.widgets;
+                let open = w.open_index().filter(|&i| w.items[i].widget == "shelf").and(w.flyout_rect());
+                let on_shelf = open.is_some_and(|r| widgets::ui::inside(r, p)) || w.items.iter().zip(&w.tiles).any(|(it, r)| it.widget == "shelf" && widgets::ui::inside(*r, p));
+                // A text has nowhere else to go: the whole dock takes it for the shelf.
+                if let Dropped::Files(paths) = what.clone()
+                    && !on_shelf
+                {
+                    // Pictures and GIFs dropped anywhere else on the dock float over every window.
+                    let pics: Vec<String> = paths.into_iter().filter(|p| p.rsplit('.').next().is_some_and(|e| media::content_type(&e.to_ascii_lowercase()).is_some())).collect();
+                    if !pics.is_empty() {
+                        self.runner.send(Act::FloatFiles(pics));
+                    }
+                } else {
+                    self.runner.send(Act::ShelfAdd(what));
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.island.as_ref().is_some_and(|is| is.panel.window.id() == id) {
+            return self.island_event(event);
+        }
+        if self.toasts.owns(id) {
+            return self.toast_event(id, event);
+        }
+        if self.switcher.as_ref().is_some_and(|s| s.panel.window.id() == id) {
+            return self.switcher_event(event);
+        }
+        if self.picker.as_ref().is_some_and(|p| p.panel.window.id() == id) {
+            return self.picker_event(event);
+        }
+        if let Some(k) = self.floaters.iter().position(|f| f.panel.window.id() == id) {
+            return self.floater_event(k, event);
+        }
+        if let Some(k) = self.pinned.iter().position(|p| p.panel.window.id() == id) {
+            return self.pinned_event(k, event);
+        }
+        if self.settings_panel.as_ref().is_some_and(|p| p.panel.window.id() == id) {
+            return self.settings_event(event_loop, event);
+        }
+        if self.wizard.as_ref().is_some_and(|w| w.panel.window.id() == id) {
+            return self.wizard_event(event_loop, event);
+        }
+        let Some(i) = self.bar_of(id) else { return };
+        match event {
+            // Graceful `taskkill` (WM_CLOSE) or Alt+F4: restore and quit.
+            WindowEvent::CloseRequested => self.quit(event_loop, concat!("main.rs:", line!())),
+            WindowEvent::RedrawRequested => {
+                // Settled = drawn and at rest.
+                let mut acts = Vec::new();
+                let mut load = Vec::new();
+                let mut pics = Vec::new();
+                let settled = self.bars[i].draw(i, &self.watch, &mut acts, &mut load, &mut pics);
+                for a in acts {
+                    // These change the dock's own app list: they run like its context-menu commands.
+                    let cmd = match a {
+                        // « Jeux » lives in the Start menu: the dock has its widget.
+                        Act::Pin(target, name) if target == widgets::act::GAMES_APP => Command::PinStart { icon_key: target.clone(), target, name },
+                        Act::Unpin(target) if target == widgets::act::GAMES_APP => Command::UnpinStart(target),
+                        Act::Pin(target, name) => Command::Pin { icon_key: target.clone(), target, name },
+                        Act::Unpin(target) => Command::Unpin(target),
+                        Act::LucentSettings => Command::Settings,
+                        Act::Profile(op) => {
+                            self.profile(op, event_loop);
+                            continue;
+                        }
+                        Act::Toast(t) => {
+                            self.toast(event_loop, t);
+                            continue;
+                        }
+                        a => {
+                            self.runner.send(a);
+                            continue;
+                        }
+                    };
+                    self.command(i, Some(cmd), event_loop);
+                }
+                for key in load {
+                    self.want_icon(i, key);
+                }
+                for (key, src) in pics {
+                    self.want_picture(i, key, src);
+                }
+                // Saved floating pictures come back with the main dock's first frame (a playing track keeps the
+                // dock from ever settling).
+                if i == 0 && !self.pinned_pending.is_empty() {
+                    for saved in std::mem::take(&mut self.pinned_pending) {
+                        self.open_pinned(event_loop, &saved);
+                    }
+                    self.sync_demand();
+                }
+                if i == 0 && !self.float_pending.is_empty() {
+                    for saved in std::mem::take(&mut self.float_pending) {
+                        self.open_floater(event_loop, &saved);
+                    }
+                }
+                if settled {
+                    if i == 0 && std::mem::take(&mut self.options.demo_toasts) {
+                        self.demo_toasts(event_loop);
+                    }
+                    if i == 0 && std::mem::take(&mut self.options.open_picker) {
+                        self.open_picker(event_loop);
+                    }
+                    if i == 0 && std::mem::take(&mut self.options.setup_wizard) {
+                        self.open_wizard(event_loop);
+                    }
+                    if let Some(tab) = self.options.open_settings.filter(|_| i == 0) {
+                        self.options.open_settings = None;
+                        self.open_settings(event_loop, Some(tab));
+                    }
+                    self.sync_icon_rects();
+                    // The main dock is on screen (live or not): now the taskbar may go.
+                    if i == 0 {
+                        self.prepare_switcher(event_loop);
+                        self.on_first_show(event_loop);
+                    }
+                }
+            }
+            WindowEvent::Resized(size) => {
+                let bar = &mut self.bars[i];
+                if overlay::restore_if_minimized(bar.hwnd, bar.window_rect) {
+                    return;
+                }
+                bar.renderer.resize(size.width, size.height);
+                bar.force();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                let bar = &mut self.bars[i];
+                bar.dock.wheel(lines);
+                bar.redraw();
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let key = key_in(&event, self.mods);
+                if let Some(k) = key {
+                    let bar = &mut self.bars[i];
+                    bar.dock.key_input(k);
+                    bar.redraw();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                let bar = &mut self.bars[i];
+                if bar.dock.focus_lost() {
+                    bar.redraw();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let bar = &mut self.bars[i];
+                bar.cursor = (bar.window_rect.left + position.x as i32, bar.window_rect.top + position.y as i32);
+                let p = bar.cursor_local();
+                bar.dock.pointer_move(p);
+                if let Some(cmd) = bar.dock.tear_off() {
+                    return self.tear_off(event_loop, i, cmd);
+                }
+                let bar = &mut self.bars[i];
+                bar.sync_hit(i, &self.watch);
+                bar.redraw();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Right => Button::Right,
+                    MouseButton::Middle => Button::Middle,
+                    _ => return,
+                };
+                let bar = &mut self.bars[i];
+                let p = bar.cursor_local();
+                match state {
+                    ElementState::Pressed => {
+                        bar.dock.pointer_down(button, p);
+                        // A click that will minimize starts the genie snapshot on the press (< 8 ms to the first frame).
+                        if self.settings.macos_window_animation {
+                            if let Some(hwnd) = bar.dock.pressed_window() {
+                                note_foreground(unsafe { GetCurrentProcessId() });
+                                genie::genie_prepare(hwnd);
+                            }
+                        }
+                    }
+                    ElementState::Released => {
+                        let s = bar.scale as f32;
+                        let cmd = bar.dock.pointer_up(button, p, bar.renderer.text(), s);
+                        self.command(i, cmd, event_loop);
+                    }
+                }
+                if let Some(bar) = self.bars.get_mut(i) {
+                    bar.sync_hit(i, &self.watch);
+                    bar.redraw();
+                }
+            }
+            // Its monitor's scale changed (or the window was created on another): our own size for that scale.
+            WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
+                let monitor = self.bars[i].monitor.clone();
+                if let Some((base, _)) = self.base(&monitor) {
+                    let h = self.bars[i].dock.window_height() as f64;
+                    let o = &self.bars[i].dock.settings;
+                    let r = overlay::bar_rect(base, monitor.scale_factor(), h, PAD as f64, o.edge_offset(), &o.position);
+                    let _ = inner_size_writer.request_inner_size(PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32));
+                    self.bars[i].layout(base);
+                    self.sync_bands();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        for f in &mut self.floaters {
+            f.tick(now);
+        }
+        for p in &mut self.pinned {
+            if p.wake.is_some_and(|w| now >= w) {
+                p.wake = None;
+                p.panel.redraw();
+            }
+        }
+        // Still dragging (Windows move loop): look again shortly, dock it the moment the button is let go.
+        if key_down(VK_LBUTTON.0) && self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
+            for p in self.pinned.iter_mut().filter(|p| p.save_at.is_some()) {
+                p.save_at = Some(now + Duration::from_millis(40));
+            }
+        } else if self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
+            for p in &mut self.pinned {
+                p.save_at = None;
+            }
+            // A card dragged back onto a capsule goes back on the dock.
+            if let Some(k) = self.pinned.iter().position(|p| self.over_dock(&p.panel)) {
+                let p = self.pinned.remove(k);
+                self.dock_widget_back(p.item);
+            }
+            self.save_pinned();
+        }
+        // Animated Start picture: the next frame at its own delay, nothing in between.
+        if let Some(due) = self.media_due.filter(|d| now >= *d) {
+            if let Some(m) = &self.media {
+                let next = (self.bars.first().map_or(0, |b| b.dock.media_frame) + 1) % m.frames.len();
+                for bar in &mut self.bars {
+                    bar.dock.media_frame = next;
+                    bar.renderer.set_media(m.w, m.h, &m.frames[next].0);
+                    bar.force();
+                }
+                // Catch up without bursts after a long stall (the window was occluded, the PC slept).
+                self.media_due = Some((due + m.frames[next].1).max(now));
+            }
+        }
+        // Animated widget pictures: the next frame into its layer on every dock that still shows it.
+        let bars = &mut self.bars;
+        self.anims.retain(|key, _| bars.iter().any(|b| b.dock.pictures.peek(key).is_some()));
+        for (key, (frames, i, due)) in &mut self.anims {
+            if now < *due {
+                continue;
+            }
+            *i = (*i + 1) % frames.len();
+            for bar in bars.iter_mut() {
+                if let Some((layer, _)) = bar.dock.pictures.peek(key) {
+                    bar.renderer.set_picture(layer, &frames[*i].0);
+                    bar.force();
+                }
+            }
+            *due = (*due + frames[*i].1).max(now);
+        }
+        // Hover delays that ended.
+        for bar in &mut self.bars {
+            if bar.wake_at.is_some_and(|w| now >= w) {
+                bar.wake_at = None;
+                bar.redraw();
+            }
+        }
+        self.sync_demand();
+        if self.island_wake.is_some_and(|w| now >= w) {
+            self.island_wake = None;
+            if let Some(is) = &self.island {
+                is.panel.redraw();
+            }
+        }
+        // Still carried (Windows move loop): dock it the moment the button is let go.
+        if key_down(VK_LBUTTON.0) {
+            if let Some(is) = self.island.as_mut().filter(|is| is.save_at.is_some_and(|t| now >= t)) {
+                is.save_at = Some(now + Duration::from_millis(40));
+            }
+        }
+        if self.island.as_ref().is_some_and(|is| is.save_at.is_some_and(|t| now >= t) && self.over_dock(&is.panel)) {
+            self.island = None;
+            let _ = self.host.db().kv_set(KV_ISLAND, "");
+            if let Some(item) = self.island_item.take() {
+                self.dock_widget_back(item);
+            }
+        }
+        if let Some(is) = self.island.as_mut().filter(|is| is.save_at.is_some_and(|t| now >= t)) {
+            is.save_at = None;
+            if let Err(e) = self.host.db().kv_set(island::KV_POS, &is.pos_json()) {
+                eprintln!("lucent-obsidian: island position: {e}");
+            }
+        }
+        if self.prayer_due.is_some_and(|d| now >= d) {
+            self.prayer_due = None;
+            self.prayer_alerts(event_loop);
+        }
+        if let Some(p) = self.picker.as_mut().filter(|p| p.wake.is_some_and(|w| now >= w)) {
+            p.wake = None;
+            p.panel.redraw();
+        }
+        if let Some(p) = self.settings_panel.as_mut().filter(|p| p.wake.is_some_and(|w| now >= w)) {
+            p.wake = None;
+            p.panel.redraw();
+        }
+        if self.settings_save.is_some_and(|d| now >= d) {
+            self.save_settings();
+        }
+        if self.calendar_due.is_some_and(|d| now >= d) {
+            self.calendar_due = None;
+            self.calendar_alerts(event_loop, None);
+        }
+        for (key, json) in self.automations.take_saves() {
+            if let Err(e) = self.host.db().kv_set(key, &json) {
+                eprintln!("lucent-obsidian: {key}: {e}");
+            }
+        }
+        if !self.toasts.is_empty() {
+            if let Some(a) = self.toast_anchor() {
+                self.toasts.set_anchor(a);
+            }
+        }
+        self.toast_due = self.toasts.tick(now);
+        if self.switcher.as_mut().is_some_and(|s| s.tick(now)) {
+            self.draw_switcher();
+            if let Some(s) = &mut self.switcher {
+                s.reveal();
+            }
+        }
+        let save = self.island.as_ref().and_then(|is| is.save_at);
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+/// The custom Start button picture (`storage::media`), decoded once; a file gone or unreadable shows the default mark.
+fn start_media(name: &str) -> Option<Media> {
+    let m = media::read(name).and_then(|(bytes, _)| ui::icons::load_media(&bytes, MEDIA_MAX_H)).filter(|m| !m.frames.is_empty());
+    if m.is_none() {
+        eprintln!("lucent-obsidian: Start picture {name} unreadable, default mark shown");
+    }
+    m
+}
+
+/// Two values serialize alike (the settings' nested blocks have no `PartialEq`).
+fn same<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+/// A pressed key as the widgets' text fields read it (Ctrl+V pastes the clipboard's text on one line).
+/// shortcut: no Ctrl+arrow word jumps, double-click word selection or undo; add them to `Caret` if fields grow.
+fn key_in(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyIn> {
+    match &event.logical_key {
+        WKey::Named(NamedKey::Backspace) => Some(KeyIn::Backspace),
+        WKey::Named(NamedKey::Delete) => Some(KeyIn::Delete),
+        WKey::Named(NamedKey::ArrowLeft) if mods.shift_key() => Some(KeyIn::SelLeft),
+        WKey::Named(NamedKey::ArrowRight) if mods.shift_key() => Some(KeyIn::SelRight),
+        WKey::Named(NamedKey::Home) if mods.shift_key() => Some(KeyIn::SelHome),
+        WKey::Named(NamedKey::End) if mods.shift_key() => Some(KeyIn::SelEnd),
+        WKey::Named(NamedKey::End) => Some(KeyIn::End),
+        WKey::Named(NamedKey::Enter) => Some(KeyIn::Enter),
+        WKey::Named(NamedKey::Escape) => Some(KeyIn::Escape),
+        WKey::Named(NamedKey::ArrowUp) => Some(KeyIn::Up),
+        WKey::Named(NamedKey::ArrowDown) => Some(KeyIn::Down),
+        WKey::Named(NamedKey::ArrowLeft) => Some(KeyIn::Left),
+        WKey::Named(NamedKey::ArrowRight) => Some(KeyIn::Right),
+        WKey::Named(NamedKey::PageUp) => Some(KeyIn::PageUp),
+        WKey::Named(NamedKey::PageDown) => Some(KeyIn::PageDown),
+        WKey::Named(NamedKey::Home) => Some(KeyIn::Home),
+        WKey::Named(NamedKey::Tab) if mods.shift_key() => Some(KeyIn::BackTab),
+        WKey::Named(NamedKey::Tab) => Some(KeyIn::Tab),
+        WKey::Character(c) if mods.control_key() => match c.to_ascii_lowercase().as_str() {
+            "v" => overlay::clipboard_text().map(|t| KeyIn::Text(t.replace(['\r', '\n'], " "))),
+            "a" => Some(KeyIn::SelectAll),
+            "c" => Some(KeyIn::Copy),
+            "x" => Some(KeyIn::Cut),
+            _ => None,
+        },
+        _ => event.text.as_ref().filter(|t| !t.chars().any(char::is_control)).map(|t| KeyIn::Text(t.to_string())),
+    }
+}
+
+/// Hash of everything a present shows: the glass inputs, every quad and every string.
+fn scene_hash(glass: &GlassDraw, quads: &[lucent_render::Quad], texts: &[lucent_render::TextDraw]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut f = |v: &[f32]| v.iter().for_each(|x| x.to_bits().hash(&mut h));
+    f(&glass.viewport);
+    f(&glass.inner);
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    // Look and Hover are small plain structs: their Debug text covers every field.
+    format!("{:?}{:?}", glass.look, glass.hover).hash(&mut h2);
+    for q in quads {
+        f(&q.rect);
+        f(&q.shape);
+        f(&q.stops);
+        q.fill.iter().chain(&q.edge).for_each(|c| f(c));
+        f(&q.tex);
+        f(&q.uv);
+        f(&q.clip);
+    }
+    for t in texts {
+        f(&[t.style.size, t.x, t.y]);
+        f(&t.color);
+        f(&t.clip);
+        t.text.hash(&mut h2);
+        (t.style.weight, t.style.icons).hash(&mut h2);
+    }
+    h.finish() ^ h2.finish().rotate_left(1)
+}
+
+/// Ends the processes owning these windows (never Lucent itself or Explorer, which is the shell).
+fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pids: Vec<u32> = Vec::new();
+    for &h in hwnds {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut pid)) };
+        if pid != 0 && pid != std::process::id() && !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    for pid in pids {
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let name = if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok() { String::from_utf16_lossy(&buf[..len as usize]).to_lowercase() } else { String::new() };
+            let r = if name.rsplit(['\\', '/']).next() == Some("explorer.exe") { Ok(()) } else { TerminateProcess(h, 1).map_err(|e| e.to_string()) };
+            let _ = CloseHandle(h);
+            r?;
+        }
+    }
+    Ok(())
+}
+
+/// « Lancer au démarrage de la session »: HKCU Run value, set to this exe or removed.
+fn set_autostart(on: bool) {
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW};
+    use windows::core::w;
+    let mut key = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), None, KEY_SET_VALUE, &mut key).is_err() {
+            return;
+        }
+        if on {
+            if let Ok(exe) = std::env::current_exe() {
+                let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+                let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
+                let _ = RegSetValueExW(key, w!("LucentObsidian"), None, REG_SZ, Some(bytes));
+            }
+        } else {
+            let _ = RegDeleteValueW(key, w!("LucentObsidian"));
+        }
+        // The app's former name: never two entries starting two copies.
+        let _ = RegDeleteValueW(key, w!("LucentOptimized"));
+        let _ = RegCloseKey(key);
+    }
+}
+
+fn main() {
+    // Own settings / layout / db, apart from the Tauri Lucent's.
+    lucent_core::storage::db::set_data_folder("lucent-obsidian");
+    overlay::start_float_keeper();
+    // Every panic reaches exit.log, also when Lucent (Tauri) owns the taskbar and the crash guards are not armed.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        lucent_core::win32::exit_log(&format!("lucent-obsidian: panic: {info}"));
+        previous(info);
+    }));
+    // The guardian copy of this exe (`--lucent-guardian <pid>`) only waits and repairs.
+    if shell::run_guardian() {
+        return;
+    }
+    lucent_core::diagnostics::mark_start();
+    // `--quit` (the installer, before it replaces the exe): close the running copy gracefully, taskbar first.
+    if std::env::args().any(|a| a == shell::QUIT_FLAG) {
+        std::process::exit(if shell::quit_running(std::time::Duration::from_secs(10)) { 0 } else { 1 });
+    }
+    // The Win key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(at) = args.iter().position(|a| a == win_key::WINKEY_FLAG) {
+        win_key::run_helper(&args[at + 1..]);
+        return;
+    }
+    let options = match parse_args() {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("lucent-obsidian: {err}");
+            std::process::exit(2);
+        }
+    };
+    // A second launch leaves before touching anything.
+    let Some(instance) = shell::single_instance() else {
+        eprintln!("lucent-obsidian: already running");
+        return;
+    };
+    // WinGloss / WinGlass -> Lucent: copies the old data folder when %APPDATA%\lucent does not exist yet (Tauri parity,
+    // invariant 4b), before anything opens it.
+    lucent_core::storage::db::migrate_legacy_data();
+    // Lucent's settings, pins and widget layout come from its database.
+    let db = match Db::open() {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("lucent-obsidian: {e} (lucent.db)");
+            std::process::exit(1);
+        }
+    };
+    apps_enum::load_pins(&db);
+    let mut settings = Settings::load(&db);
+    if let Some(theme) = &options.theme {
+        settings.theme = theme.clone();
+    }
+    if let Some(frost) = options.frost {
+        settings.glass_frost_level = frost;
+    }
+    let lang = Lang::parse(options.lang.as_deref().unwrap_or(&settings.language));
+    let options = Options { setup_wizard: options.setup_wizard || !settings.has_completed_setup, ..options };
+    settings.language = lang.code().into();
+    let probe = Dock::new(settings.clone(), lang);
+    let media = settings.start_button_image_path.as_deref().and_then(start_media);
+    // Live glass needs Windows 10 2004+ (WDA_EXCLUDEFROMCAPTURE); older builds keep the frosted fallback.
+    let body = if options.test_pill { Body::Pure } else { probe.body(dxgi_capture::live_supported()) };
+    genie::set_style(&settings.window_animation_style, &settings.window_animation_speed);
+    genie::set_title_bar_hook(settings.macos_window_animation);
+
+    // Taskbar: unless `--keep-taskbar`, armed now (crash leftovers repaired, guardian up), applied once the dock shows.
+    let taskbar = if options.hide_taskbar { shell::TaskbarGuard::arm(&settings.taskbar_mode) } else { None };
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    shell::start_sentinel(proxy.clone());
+    let watch = watch::start(proxy.clone());
+    let (wake, wake_rx) = mpsc::channel();
+    start_apps_thread(proxy.clone(), wake_rx);
+    let icons = start_icon_thread(proxy.clone());
+    let pictures = start_picture_thread(proxy.clone());
+    let layout = widgets::layout(db.kv_get("layout").as_deref(), &settings.disabled_modules);
+    let drops = Mutex::new(proxy.clone());
+    file_drag::on_drop(Box::new(move |hwnd, x, y, what| {
+        let _ = drops.lock().send_event(UserEvent::Drop(hwnd, x, y, what));
+    }));
+    let hovers = Mutex::new(proxy.clone());
+    file_drag::on_hover(Box::new(move |hwnd, at| {
+        let _ = hovers.lock().send_event(UserEvent::DragHover(hwnd, at));
+    }));
+    let keys = Mutex::new(proxy.clone());
+    win_key::set_handler(move |press| {
+        let _ = keys.lock().send_event(UserEvent::WinKey(press));
+    });
+    switcher::start();
+    let keys = Mutex::new(proxy.clone());
+    win_key::set_alt_handler(move |key| {
+        let at = Instant::now();
+        let _ = keys.lock().send_event(UserEvent::AltTab(key, switcher::opening(key), at));
+    });
+    let sink: Sink = Arc::new(ProxySink(Mutex::new(proxy.clone())));
+    let host: HostRef = Arc::new(SimpleHost { db, settings: parking_lot::RwLock::new(settings.clone()), sink: sink.clone() });
+    // The HTTPS providers and their refreshes run on one current-thread runtime, driven by its own thread.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+    let rt_handle = rt.handle().clone();
+    let _ = std::thread::Builder::new().name("lucent-providers".into()).spawn(move || rt.block_on(std::future::pending::<()>()));
+    let poller = Poller::start(host.clone());
+    let runner = Runner::start(host.clone(), rt_handle.clone(), poller.clone());
+    let media_due = media.as_ref().filter(|m| m.frames.len() > 1).map(|m| Instant::now() + m.frames[0].1);
+    let automations = automations::Automations::load(host.db(), chrono::Utc::now().timestamp_millis());
+    let db_pinned = host.db().kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
+    // Empty = closed (an unreadable layout would read as the default one, which has a media widget).
+    let db_island = host.db().kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
+    let db_floats = host.db().kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
+    let db_start_pins: Option<Vec<serde_json::Value>> = host.db().kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
+    let mut app = App {
+        options,
+        proxy,
+        settings,
+        screen_settings: host.db().kv_get("screen_settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+        settings_target: 0,
+        edit_bar: 0,
+        picker_bar: 0,
+        lang,
+        media,
+        body,
+        bars: Vec::new(),
+        gpus: Vec::new(),
+        apps: Vec::new(),
+        icon_cache: HashMap::new(),
+        picture_cache: HashMap::new(),
+        anims: HashMap::new(),
+        pictures,
+        requested: HashSet::new(),
+        icons,
+        wake,
+        watch,
+        taskbar,
+        capture_started: false,
+        genie_installed: false,
+        icon_rects: Vec::new(),
+        media_due,
+        error: None,
+        layout,
+        sink,
+        host,
+        poller,
+        runner,
+        rt: rt_handle,
+        started: HashSet::new(),
+        demand: Vec::new(),
+        gaming: None,
+        boosted: Default::default(),
+        boosted_at: None,
+        mods: ModifiersState::default(),
+        island: None,
+        island_wake: None,
+        island_item: db_island,
+        toasts: toast::Toasts::default(),
+        toast_due: None,
+        switcher: None,
+        picker: None,
+        settings_panel: None,
+        settings_save: None,
+        wizard: None,
+        automations,
+        prayer_due: None,
+        calendar_due: None,
+        install: None,
+        start_list: db_start_pins.clone(),
+        history: Vec::new(),
+        undoing: false,
+        floaters: Vec::new(),
+        drag_hover: None,
+        pinned: Vec::new(),
+        pinned_pending: db_pinned,
+        float_pending: db_floats,
+        ambient_key: String::new(),
+        ambient_pal: None,
+    };
+    let _ = event_loop.run_app(&mut app);
+    // Every way out of the loop gives the taskbar back (TaskbarGuard's Drop; idempotent after `quit`).
+    genie::set_title_bar_hook(false);
+    drop(app.bars.drain(..));
+    let error = app.error.take();
+    let install = app.install.take();
+    drop(app);
+    if let Some(path) = install {
+        // Taskbar restored by `quit`, windows gone: free the mutex so the new version can start, then hand over.
+        drop(instance);
+        if let Err(e) = lucent_core::updater::launch_installer(&path) {
+            lucent_core::win32::exit_log(&format!("lucent-obsidian: update installer failed to start: {e}"));
+        }
+        return;
+    }
+    drop(instance);
+    if let Some(err) = error {
+        eprintln!("lucent-obsidian: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luminance_reads_the_pill_area_only() {
+        // 8x8 BGRA frame: black margin, a white 4x4 pill at (2, 2).
+        let mut px = vec![0u8; 8 * 8 * 4];
+        for y in 2..6 {
+            for x in 2..6 {
+                px[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        assert!((pill_luminance(&px, 8, [2, 2, 4, 4]) - 1.0).abs() < 1e-5);
+        assert_eq!(pill_luminance(&px, 8, [0, 0, 2, 2]), 0.0);
+        // Pure blue (B first in BGRA) weighs 0.0722.
+        assert!((pill_luminance(&[255, 0, 0, 255], 1, [0, 0, 1, 1]) - 0.0722).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_hit_shape_covers_the_capsule_and_the_menu() {
+        let s = Shape { pill: [100.0, 500.0, 300.0, 48.0], radius: 24.0, popups: vec![[120.0, 300.0, 230.0, 77.0]] };
+        assert!(s.contains((250, 524)) && s.contains((130, 310)));
+        assert!(!s.contains((101, 501)), "rounded corner");
+        assert!(!s.contains((50, 524)) && !s.contains((250, 450)));
+    }
+}

@@ -1,0 +1,453 @@
+//! Dock rules shared by the Tauri dock and lucent-obsidian: the docked edge, the foreground-only
+//! fullscreen rule (`should_hide_for`) and the pure auto-hide / edge-dwell / stale-hold state machines.
+//! Moved from src-tauri's `window_manager`, which re-exports them; their tests stay there.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, WS_CAPTION, WS_THICKFRAME,
+};
+
+use super::from_wide;
+
+/// The docks are hidden behind a fullscreen app (not just slid away by auto-hide): no genie or toast over it.
+static OVERLAYS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub fn overlays_hidden() -> bool {
+    OVERLAYS_HIDDEN.load(Ordering::SeqCst)
+}
+
+pub fn set_overlays_hidden(hidden: bool) {
+    OVERLAYS_HIDDEN.store(hidden, Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockEdge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl DockEdge {
+    pub fn parse(s: &str) -> DockEdge {
+        match s {
+            "top" => DockEdge::Top,
+            "left" => DockEdge::Left,
+            "right" => DockEdge::Right,
+            _ => DockEdge::Bottom,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DockEdge::Bottom => "bottom",
+            DockEdge::Top => "top",
+            DockEdge::Left => "left",
+            DockEdge::Right => "right",
+        }
+    }
+    /// Left / right: the dock is a vertical column, like a taskbar docked to a side.
+    pub fn vertical(self) -> bool {
+        matches!(self, DockEdge::Left | DockEdge::Right)
+    }
+}
+
+/// Physical-pixel rectangle (monitor bounds or a window placement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn monitor_rect_of(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() { Some(info.rcMonitor) } else { None }
+    }
+}
+
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    from_wide(&buf[..len.max(0) as usize])
+}
+
+/// Shell surfaces that can be foreground (and may even span the monitor) but are never a
+/// "fullscreen app": the desktop, the taskbar, Alt+Tab / Task View, Start / Search hosts.
+pub const SHELL_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "XamlExplorerHostIslandWindow",
+    "MultitaskingViewFrame",
+    "TaskSwitcherWnd",
+    "TaskSwitcherOverlayWnd",
+    "ForegroundStaging",
+    "Windows.UI.Core.CoreWindow",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+];
+
+/// Everything the hide decision needs to know about the foreground window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForegroundInfo {
+    pub class: String,
+    pub own_process: bool,
+    pub zoomed: bool,
+    pub has_caption: bool,
+    /// WS_THICKFRAME: a resizable frame (normal maximized apps keep it, borderless games drop it).
+    pub has_thick_frame: bool,
+    pub rect: RECT,
+    pub monitor: RECT,
+    /// The window belongs to a game (`is_game_path`), windowed or not.
+    pub game: bool,
+}
+
+/// Pure decision: hide the dock **only** while the *current* foreground window is a fullscreen
+/// (exclusive or borderless) app on the dock's monitor. A game running in the background never
+/// keeps the dock hidden: the moment Alt+Tab / Win / a click moves the foreground elsewhere this
+/// returns false. `d3d_fullscreen` (SHQueryUserNotificationState) only vouches for a foreground
+/// window that already covers the dock's monitor.
+pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_fullscreen: bool) -> bool {
+    let Some(fg) = fg else { return false };
+    if fg.own_process || SHELL_CLASSES.contains(&fg.class.as_str()) || fg.monitor != dock_monitor {
+        return false;
+    }
+    let covers = fg.rect.left <= fg.monitor.left
+        && fg.rect.top <= fg.monitor.top
+        && fg.rect.right >= fg.monitor.right
+        && fg.rect.bottom >= fg.monitor.bottom;
+    if !covers {
+        return false;
+    }
+    // With a hidden taskbar a *maximized* app window also covers the whole monitor, even while a
+    // game elsewhere keeps SHQueryUserNotificationState at D3D-fullscreen: it keeps its caption or
+    // resize frame. A maximized window with neither is a borderless game (Unreal's windowed
+    // fullscreen, as in Valorant, maximizes its WS_POPUP window): that one hides the dock.
+    if fg.zoomed {
+        return !fg.has_caption && !fg.has_thick_frame;
+    }
+    // Exclusive fullscreen may keep a caption style; then D3D state must vouch for it.
+    !fg.has_caption || d3d_fullscreen
+}
+
+/// Inspect a window for `should_hide_for`. `None` when it is gone or has no monitor.
+pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        Some(ForegroundInfo {
+            class: class_name(hwnd),
+            own_process: pid == GetCurrentProcessId(),
+            zoomed: IsZoomed(hwnd).as_bool(),
+            has_caption: style & WS_CAPTION.0 == WS_CAPTION.0,
+            has_thick_frame: style & WS_THICKFRAME.0 != 0,
+            rect,
+            monitor: monitor_rect_of(hwnd)?,
+            game: game_pid(pid),
+        })
+    }
+}
+
+/// Game libraries' install folders: a process started from one is a game (launchers and their helpers live
+/// elsewhere). Folded to lower case with `\` separators.
+const GAME_DIRS: &[&str] = &[
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\riot games\\",
+    "\\xboxgames\\",
+    "\\gog galaxy\\games\\",
+    "\\gog games\\",
+    "\\ubisoft game launcher\\games\\",
+    "\\ea games\\",
+    "\\electronic arts\\",
+    "\\rockstar games\\",
+    "\\battle.net\\games\\",
+    "\\blizzard entertainment\\",
+    "\\amazon games\\library\\",
+    "\\itch\\apps\\",
+];
+
+/// Launchers installed under those folders are not games.
+const NOT_GAMES: &[&str] = &["riotclientservices.exe", "riotclientux.exe", "epicgameslauncher.exe", "battle.net.exe", "eadesktop.exe", "rockstarlauncher.exe", "steam.exe", "steamwebhelper.exe", "galaxyclient.exe", "upc.exe"];
+
+pub fn is_game_path(path: &str) -> bool {
+    let p = path.to_lowercase().replace('/', "\\");
+    let exe = p.rsplit('\\').next().unwrap_or("");
+    // Wallpaper Engine lives in a Steam library but draws the desktop (and its settings window is no game).
+    GAME_DIRS.iter().any(|d| p.contains(d)) && !NOT_GAMES.contains(&exe) && !p.contains("\\wallpaper_engine\\")
+}
+
+/// `is_game_path` for a process, remembered per pid (the foreground poll runs every 150 ms).
+fn game_pid(pid: u32) -> bool {
+    use std::sync::Mutex;
+    static LAST: Mutex<(u32, bool)> = Mutex::new((0, false));
+    if let Ok(l) = LAST.lock() {
+        if l.0 == pid && pid != 0 {
+            return l.1;
+        }
+    }
+    let game = super::apps_enum::process_image_path(pid).is_some_and(|p| is_game_path(&p));
+    if let Ok(mut l) = LAST.lock() {
+        *l = (pid, game);
+    }
+    game
+}
+
+pub fn d3d_fullscreen() -> bool {
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) => state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_BUSY,
+        Err(_) => false,
+    }
+}
+
+/// Slide-out animation length before the dock is truly hidden.
+pub const SLIDE_OUT: Duration = Duration::from_millis(300);
+
+// ---------------------------------------------------------------------------------------------
+// Auto-hide (« Masquer automatiquement le dock »)
+// ---------------------------------------------------------------------------------------------
+
+/// Cursor poll cadence while auto-hide is on (reveal must feel instant at the edge).
+pub const AUTO_HIDE_POLL: Duration = Duration::from_millis(35);
+/// Auto-hide poll while the cursor is far from the dock and its edge (`POLL_NEAR_PX`).
+pub const AUTO_HIDE_IDLE_POLL: Duration = Duration::from_millis(100);
+/// How long the cursor must stay away before the dock slides out.
+pub const AUTO_HIDE_GRACE: Duration = Duration::from_millis(400);
+/// Hysteresis around the dock's interactive rects, logical px.
+pub const AUTO_HIDE_MARGIN: f64 = 24.0;
+/// Reveal band: distance in px from the docked edge's last pixel row.
+pub const EDGE_REVEAL_PX: i32 = 3;
+
+/// Is the cursor within `margin` px of the docked edge of `monitor` (any monitor: the dock may move there)?
+pub fn near_edge(cursor: POINT, monitor: RECT, edge: DockEdge, margin: i32) -> bool {
+    match edge {
+        DockEdge::Bottom => cursor.y >= monitor.bottom - margin,
+        DockEdge::Top => cursor.y < monitor.top + margin,
+        DockEdge::Left => cursor.x < monitor.left + margin,
+        DockEdge::Right => cursor.x >= monitor.right - margin,
+    }
+}
+
+/// Is the cursor within `margin` px of any of the rects?
+pub fn near_any(cursor: POINT, rects: &[RECT], margin: i32) -> bool {
+    rects.iter().any(|r| {
+        cursor.x >= r.left - margin && cursor.x < r.right + margin && cursor.y >= r.top - margin && cursor.y < r.bottom + margin
+    })
+}
+
+/// Is the cursor between the dock's rects and its screen edge, within their span? With a large dock offset (up to
+/// 48 px) that strip is wider than `AUTO_HIDE_MARGIN`: a cursor crossing it from the reveal edge is not away.
+pub fn in_edge_gap(cursor: POINT, rects: &[RECT], monitor: RECT, edge: DockEdge) -> bool {
+    let along = |r: &RECT| if edge.vertical() { (r.top, r.bottom) } else { (r.left, r.right) };
+    let Some((lo, hi)) = rects.iter().map(along).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else { return false };
+    let at = if edge.vertical() { cursor.y } else { cursor.x };
+    if at < lo || at >= hi {
+        return false;
+    }
+    match edge {
+        DockEdge::Bottom => rects.iter().all(|r| cursor.y >= r.bottom) && cursor.y < monitor.bottom,
+        DockEdge::Top => rects.iter().all(|r| cursor.y < r.top) && cursor.y >= monitor.top,
+        DockEdge::Left => rects.iter().all(|r| cursor.x < r.left) && cursor.x >= monitor.left,
+        DockEdge::Right => rects.iter().all(|r| cursor.x >= r.right) && cursor.x < monitor.right,
+    }
+}
+
+/// Is the cursor touching the docked edge of `monitor` (<= `EDGE_REVEAL_PX`) within `span` (the
+/// dock's x range, or its y range on a left / right dock)?
+pub fn at_reveal_edge(cursor: POINT, monitor: RECT, span: (i32, i32), edge: DockEdge) -> bool {
+    let inside = cursor.x >= monitor.left && cursor.x < monitor.right && cursor.y >= monitor.top && cursor.y < monitor.bottom;
+    let along = if edge.vertical() { cursor.y } else { cursor.x };
+    if !inside || along < span.0 || along >= span.1 {
+        return false;
+    }
+    match edge {
+        DockEdge::Bottom => monitor.bottom - 1 - cursor.y <= EDGE_REVEAL_PX,
+        DockEdge::Top => cursor.y - monitor.top <= EDGE_REVEAL_PX,
+        DockEdge::Left => cursor.x - monitor.left <= EDGE_REVEAL_PX,
+        DockEdge::Right => monitor.right - 1 - cursor.x <= EDGE_REVEAL_PX,
+    }
+}
+
+/// One cursor sample for the auto-hide state machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AutoHideSample {
+    /// Cursor is more than the margin away from every interactive rect (false when none is known).
+    pub away: bool,
+    /// Cursor touches the docked screen edge within the dock's span.
+    pub at_edge: bool,
+    /// A flyout / menu / preview / focused field / Settings or picker window keeps the dock open.
+    pub hold: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoHideEffect {
+    /// Start the slide-out (webview animation, hit regions dropped, capture paused).
+    StartHide,
+    /// Slide finished: truly hide the window.
+    FinishHide,
+    /// Show again (raw Win32) and slide in.
+    Reveal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AutoHidePhase {
+    #[default]
+    Shown,
+    Leaving(Instant),
+    Hidden,
+}
+
+/// Pure auto-hide state machine: hide after `AUTO_HIDE_GRACE` away (never while held), reveal
+/// only at the screen edge.
+#[derive(Debug, Default)]
+pub struct AutoHide {
+    phase: AutoHidePhase,
+    away_since: Option<Instant>,
+}
+
+impl AutoHide {
+    pub fn is_hidden(&self) -> bool {
+        self.phase != AutoHidePhase::Shown
+    }
+
+    /// Mid slide-out: the watcher keeps polling fast until it is finished.
+    pub fn is_leaving(&self) -> bool {
+        matches!(self.phase, AutoHidePhase::Leaving(_))
+    }
+
+    /// A fullscreen hide took over mid-slide: the window is hidden now, so a slide is finished.
+    pub fn settle(&mut self) {
+        if let AutoHidePhase::Leaving(_) = self.phase {
+            self.phase = AutoHidePhase::Hidden;
+        }
+    }
+
+    pub fn step(&mut self, enabled: bool, s: AutoHideSample, now: Instant) -> Option<AutoHideEffect> {
+        if !enabled || s.hold {
+            self.away_since = None;
+            if self.phase == AutoHidePhase::Shown {
+                return None;
+            }
+            self.phase = AutoHidePhase::Shown;
+            return Some(AutoHideEffect::Reveal);
+        }
+        match self.phase {
+            AutoHidePhase::Shown => {
+                // Resting on the edge counts as "near": no hide/reveal ping-pong there.
+                if !s.away || s.at_edge {
+                    self.away_since = None;
+                    return None;
+                }
+                let since = *self.away_since.get_or_insert(now);
+                if now.duration_since(since) < AUTO_HIDE_GRACE {
+                    return None;
+                }
+                self.away_since = None;
+                self.phase = AutoHidePhase::Leaving(now);
+                Some(AutoHideEffect::StartHide)
+            }
+            AutoHidePhase::Leaving(_) | AutoHidePhase::Hidden if s.at_edge => {
+                self.phase = AutoHidePhase::Shown;
+                Some(AutoHideEffect::Reveal)
+            }
+            AutoHidePhase::Leaving(since) if now.duration_since(since) >= SLIDE_OUT => {
+                self.phase = AutoHidePhase::Hidden;
+                Some(AutoHideEffect::FinishHide)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Optional long-dwell peek while a fullscreen app has the dock hidden (`fullscreen_dwell_reveal`).
+// 2026-12-08: 650 ms read as « trop long »; a still cursor with no button down still rules out aim flicks.
+pub const FULLSCREEN_DWELL: Duration = Duration::from_millis(120);
+/// Cursor wobble (physical px) that still counts as resting.
+pub const DWELL_JITTER_PX: i32 = 2;
+
+/// Pure: the cursor must rest at the docked edge, still and with no mouse button down, for
+/// `FULLSCREEN_DWELL`. A downward aim flick never qualifies: it moves, usually holds a button, and
+/// games pin the cursor to their own window centre anyway.
+#[derive(Debug, Default)]
+pub struct EdgeDwell {
+    since: Option<(POINT, Instant)>,
+}
+
+impl EdgeDwell {
+    pub fn step(&mut self, at_edge: bool, button_down: bool, cursor: POINT, now: Instant) -> bool {
+        if !at_edge || button_down {
+            self.since = None;
+            return false;
+        }
+        match self.since {
+            Some((p, t)) if (p.x - cursor.x).abs() <= DWELL_JITTER_PX && (p.y - cursor.y).abs() <= DWELL_JITTER_PX => {
+                now.duration_since(t) >= FULLSCREEN_DWELL
+            }
+            _ => {
+                self.since = Some((cursor, now));
+                false
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.since = None;
+    }
+}
+
+/// How long a dock's hold may outlive the pointer, the mouse buttons and focus before the watchdog releases it.
+pub const STALE_HOLD: Duration = Duration::from_secs(10);
+
+/// Pure: true once `idle` has held continuously for `STALE_HOLD`, then the count starts over, so a hold that
+/// survives its release is retried every period rather than on every tick.
+#[derive(Debug, Default)]
+pub struct StaleHold {
+    since: Option<Instant>,
+}
+
+impl StaleHold {
+    pub fn step(&mut self, idle: bool, now: Instant) -> bool {
+        if !idle {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < STALE_HOLD {
+            return false;
+        }
+        self.since = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod game_tests {
+    #[test]
+    fn games_are_told_from_their_launchers() {
+        assert!(super::is_game_path(r"D:\SteamLibrary\steamapps\common\Hades\x64\Hades.exe"));
+        assert!(super::is_game_path(r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"));
+        assert!(super::is_game_path(r"C:\XboxGames\Forza Horizon 5\Content\ForzaHorizon5.exe"));
+        assert!(!super::is_game_path(r"C:\Riot Games\Riot Client\RiotClientServices.exe"));
+        assert!(!super::is_game_path(r"C:\Program Files (x86)\Steam\steam.exe"));
+        assert!(!super::is_game_path(r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe"));
+        assert!(!super::is_game_path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+    }
+}

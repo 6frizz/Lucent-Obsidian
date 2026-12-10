@@ -1,0 +1,181 @@
+//! The webview dictionaries (`src/i18n`) at run time: the native widgets look strings up by the same keys, so a
+//! wording change in the TS dictionaries reaches both docks. Each language is parsed once, when first asked for.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use super::Lang;
+
+/// `"key": "value"` pairs of one TS object literal starting at `start` and ending at the first
+/// line that is just `}` / `};` (values keep their TS escapes; see `unescape`).
+pub(crate) fn pairs(src: &str, start: &str) -> Vec<(String, String)> {
+    let from = src.find(start).unwrap_or_else(|| panic!("{start} not found")) + start.len();
+    let body = &src[from..from + src[from..].find("\n}").expect("object end")];
+    let mut strings = Vec::new(); // (literal, followed by ':')
+    let mut chars = body.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut end = i + 1;
+        while let Some((j, c)) = chars.next() {
+            end = j;
+            if c == '\\' {
+                chars.next();
+            } else if c == '"' {
+                break;
+            }
+        }
+        let colon = body[end + 1..].trim_start().starts_with(':');
+        strings.push((body[i + 1..end].to_string(), colon));
+    }
+    let mut out = Vec::new();
+    let mut it = strings.into_iter();
+    while let Some((s, colon)) = it.next() {
+        if colon {
+            out.push((s, it.next().expect("value").0));
+        }
+    }
+    out
+}
+
+/// The escapes of a TS string literal: `\"`, `\\`, `\n`, `\t`, `\uXXXX`, `\u{…}`.
+pub(crate) fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = if it.peek() == Some(&'{') {
+                    it.next();
+                    it.by_ref().take_while(|&c| c != '}').collect()
+                } else {
+                    it.by_ref().take(4).collect()
+                };
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+fn source(lang: Lang) -> (&'static str, &'static str) {
+    const BASE: &str = include_str!("../../i18n/translations.ts");
+    match lang {
+        Lang::Fr => (BASE, "const fr: Dictionary = {"),
+        Lang::En => (BASE, "const en = {"),
+        Lang::Es => (include_str!("../../i18n/locales/es.ts"), "= {"),
+        Lang::De => (include_str!("../../i18n/locales/de.ts"), "= {"),
+        Lang::Tr => (include_str!("../../i18n/locales/tr.ts"), "= {"),
+        Lang::Ar => (include_str!("../../i18n/locales/ar.ts"), "= {"),
+        Lang::Ja => (include_str!("../../i18n/locales/ja.ts"), "= {"),
+        Lang::Pt => (include_str!("../../i18n/locales/pt.ts"), "= {"),
+        Lang::It => (include_str!("../../i18n/locales/it.ts"), "= {"),
+        Lang::Ru => (include_str!("../../i18n/locales/ru.ts"), "= {"),
+        Lang::Ko => (include_str!("../../i18n/locales/ko.ts"), "= {"),
+        Lang::Zh => (include_str!("../../i18n/locales/zh.ts"), "= {"),
+        Lang::Nl => (include_str!("../../i18n/locales/nl.ts"), "= {"),
+        Lang::Fa => (include_str!("../../i18n/locales/fa.ts"), "= {"),
+    }
+}
+
+type Dict = HashMap<&'static str, &'static str>;
+
+/// Strings only the native dock has (no WebView page shows them yet): `(key, English, French)`. A webview dictionary
+/// that has the key wins; other languages read the English one.
+pub const NATIVE: &[(&str, &str, &str)] = &[
+    ("menu.pinStart", "Pin to Start menu", "Épingler au menu Démarrer"),
+    ("menu.unpinStart", "Unpin from Start menu", "Détacher du menu Démarrer"),
+    ("menu.pinBoth", "Pin to dock and Start menu", "Épingler au dock et au menu Démarrer"),
+    ("menu.startPicture", "Image or GIF…", "Image ou GIF…"),
+    ("menu.startPictureReset", "Back to the Lucent mark", "Revenir au logo Lucent"),
+    ("menu.floatPicture", "Float on screen", "Faire flotter sur l'écran"),
+    ("menu.unfloat", "Close floating picture", "Fermer l'image flottante"),
+    ("menu.framePicture", "Choose a picture or GIF…", "Choisir une image ou un GIF…"),
+    ("menu.floatNew", "Float a picture on screen…", "Faire flotter une image…"),
+    ("settings.desktopOnly", "Only on the desktop", "Seulement sur le bureau"),
+    (
+        "settings.desktopOnlyHint",
+        "The bar shows only while the desktop and your wallpaper are in front. Any open app slides it away; the screen edge brings it back",
+        "La barre ne s'affiche que lorsque le bureau est au premier plan, avec votre fond d'écran. Toute application ouverte la masque, le bord de l'écran la rappelle",
+    ),
+    ("settings.barAdaptive", "Adaptive", "Adaptative"),
+    (
+        "settings.barStyleHintAdaptive",
+        "Adaptive: a floating capsule over the desktop that stretches along the whole edge while an app is maximized.",
+        "Adaptative : une capsule flottante sur le bureau, qui s'étire sur tout le bord quand une application est agrandie.",
+    ),
+    ("settings.autoHideStyle", "Hide animation", "Animation de masquage"),
+    ("settings.autoHideSlide", "Slide", "Glissement"),
+    ("settings.autoHideFade", "Fade", "Fondu"),
+    ("settings.autoHideScale", "Modern", "Moderne"),
+    ("settings.dragHint", "You can also drag the bar itself up or down: it stays where you drop it, and snaps to the top past the middle of the screen.", "Vous pouvez aussi faire glisser la barre vers le haut ou le bas : elle reste où vous la lâchez, et passe en haut au-delà du milieu de l'écran."),
+    ("flyout.wifiNetworks", "Wi-Fi networks", "Réseaux Wi-Fi"),
+    ("flyout.bluetoothDevices", "Bluetooth devices", "Appareils Bluetooth"),
+    ("flyout.openSettings", "More settings", "Plus de paramètres"),
+    ("settings.showLyrics", "Show lyrics", "Afficher les paroles"),
+    ("settings.showLyricsHint", "The floating player shows the current line of the song. Sends the artist and title to lrclib.net.", "Le lecteur flottant affiche la ligne en cours de la chanson. Envoie l'artiste et le titre à lrclib.net."),
+    ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
+];
+
+/// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).
+fn dictionary(lang: Lang) -> &'static Dict {
+    static DICTS: [OnceLock<Dict>; 14] = [const { OnceLock::new() }; 14];
+    DICTS[lang as usize].get_or_init(|| {
+        let (src, start) = source(lang);
+        let mut d: Dict = pairs(src, start).into_iter().map(|(k, v)| (&*Box::leak(k.into_boxed_str()), &*Box::leak(unescape(&v).into_boxed_str()))).collect();
+        for &(k, en, fr) in NATIVE {
+            match lang {
+                Lang::Fr => d.entry(k).or_insert(fr),
+                Lang::En => d.entry(k).or_insert(en),
+                _ => continue,
+            };
+        }
+        d
+    })
+}
+
+/// The webview string `key` in `lang`; English when it is missing there, the key itself when nowhere.
+pub fn ui(lang: Lang, key: &'static str) -> &'static str {
+    dictionary(lang).get(key).or_else(|| dictionary(Lang::En).get(key)).copied().unwrap_or(key)
+}
+
+/// A key built at run time (`td` in the WebView: `tier.${key}`): None when no dictionary has it.
+pub fn ui_dyn(lang: Lang, key: &str) -> Option<&'static str> {
+    dictionary(lang).get(key).or_else(|| dictionary(Lang::En).get(key)).copied()
+}
+
+/// `ui` with its `{name}` placeholders filled.
+pub fn ui_fill(lang: Lang, key: &'static str, args: &[(&str, &str)]) -> String {
+    let mut s = ui(lang, key).to_string();
+    for (name, value) in args {
+        s = s.replace(&format!("{{{name}}}"), value);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_lookup_reads_the_webview_dictionaries() {
+        assert_eq!(ui(Lang::En, "volume.title"), "Volume");
+        assert_eq!(ui(Lang::Fr, "volume.mute"), "Couper le son");
+        assert!(!ui(Lang::Ar, "volume.output").is_ascii());
+        assert_eq!(ui(Lang::En, "no.such.key"), "no.such.key");
+        assert_eq!(unescape(r#"a\"b\\cé\u{1F600}\n"#), "a\"b\\cé😀\n");
+        let filled = ui_fill(Lang::En, "storage.freeOf", &[("free", "12 GB"), ("total", "1 TB")]);
+        assert!(filled.contains("12 GB") && filled.contains("1 TB") && !filled.contains('{'), "{filled}");
+    }
+}

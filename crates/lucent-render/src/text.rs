@@ -1,0 +1,259 @@
+//! Dock text through cosmic-text (HarfBuzz-compatible shaping, bidi) and glyphon (glyph atlas on the GPU).
+//!
+//! Whole strings are shaped as one run with no letter spacing, so Arabic / Persian letters join; the paragraph
+//! direction comes from the text itself (bidi), and the caller mirrors the layout. Only a curated set of Windows
+//! fonts is loaded (memory-mapped): Segoe UI for Latin, Cyrillic, Greek, Arabic and Persian, Yu Gothic, Microsoft
+//! YaHei and Malgun Gothic for CJK (cosmic-text's Windows fallback names), and Segoe Fluent Icons / MDL2 Assets
+//! for menu glyphs. Sizes are physical px: the caller multiplies by the DPI scale.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use glyphon::{Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb};
+
+/// Font files read from `%WINDIR%\Fonts` when present.
+const FONT_FILES: [&str; 15] = [
+    "segoeui.ttf",
+    // Display face for the lyrics line (variable weight), close to Liner's SF Pro / Inter.
+    "SegUIVar.ttf",
+    "seguisb.ttf",
+    "segoeuib.ttf",
+    "seguisym.ttf",
+    "tahoma.ttf",
+    "YuGothR.ttc",
+    "YuGothM.ttc",
+    "msyh.ttc",
+    "msyhbd.ttc",
+    "malgun.ttf",
+    "malgunbd.ttf",
+    // Menu glyphs: Windows 11, then Windows 10.
+    "SegoeIcons.ttf",
+    "segmdl2.ttf",
+    "meiryo.ttc",
+];
+
+/// Which face a string is set in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    /// Font size, physical px.
+    pub size: f32,
+    pub weight: u16,
+    /// The icon font (Segoe Fluent Icons / MDL2 Assets) instead of Segoe UI.
+    pub icons: bool,
+}
+
+/// Leading marker for the display face (both are Inter now; kept so callers need not change).
+/// shortcut: a marker char instead of a `TextStyle` field (11 call sites), move to a field if more faces come.
+pub const DISPLAY: char = '';
+
+/// One string to draw this frame. `x` / `y`: top-left of its line box, px in the target.
+#[derive(Clone, Debug)]
+pub struct TextDraw {
+    pub text: String,
+    pub style: TextStyle,
+    pub x: f32,
+    pub y: f32,
+    /// Straight sRGB colour with alpha, 0..1.
+    pub color: [f32; 4],
+    /// Clip rect `[left, top, right, bottom]` px.
+    pub clip: [f32; 4],
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    text: String,
+    size: u32,
+    weight: u16,
+    icons: bool,
+}
+
+impl Key {
+    fn of(text: &str, style: TextStyle) -> Key {
+        Key { text: text.to_string(), size: style.size.to_bits(), weight: style.weight, icons: style.icons }
+    }
+}
+
+pub struct Text {
+    fonts: FontSystem,
+    swash: SwashCache,
+    atlas: TextAtlas,
+    renderer: TextRenderer,
+    viewport: Viewport,
+    /// Shaped buffers by string + style, with their measured `[width, line height]`.
+    buffers: HashMap<Key, (Buffer, [f32; 2])>,
+    /// A frame's strings are being shaped: the cache must not be cleared under them.
+    preparing: bool,
+    icon_family: Option<String>,
+    /// `han_family` of the UI language.
+    han: &'static str,
+    prepared: bool,
+}
+
+/// The curated font database (missing files are skipped: Windows N editions, older builds).
+/// Read once per process: every dock's `Text` clones it, and a clone shares the font data (`Arc` sources), so a
+/// second monitor's dock does not load the CJK fonts (tens of MB) again.
+fn font_db() -> (fontdb::Database, Option<String>) {
+    static DB: std::sync::OnceLock<(fontdb::Database, Option<String>)> = std::sync::OnceLock::new();
+    DB.get_or_init(load_font_db).clone()
+}
+
+/// Family name of the embedded Inter variable font.
+pub const INTER: &str = "Inter Variable";
+
+fn load_font_db() -> (fontdb::Database, Option<String>) {
+    let mut db = fontdb::Database::new();
+    let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts");
+    for file in FONT_FILES {
+        let _ = db.load_font_file(dir.join(file));
+    }
+    // Inter (SIL OFL 1.1, fonts/Inter-LICENSE.txt), built into the exe: the UI face everywhere, the closest free
+    // match to Apple's SF Pro. Scripts it lacks (Arabic, Thai, CJK…) fall back to the Windows fonts above.
+    db.load_font_data(include_bytes!("../fonts/InterVariable.ttf").to_vec());
+    db.set_sans_serif_family(INTER);
+    let has = |name: &str| db.faces().any(|f| f.families.iter().any(|(n, _)| n == name));
+    let icons = ["Segoe Fluent Icons", "Segoe MDL2 Assets"].into_iter().find(|n| has(n)).map(str::to_string);
+    (db, icons)
+}
+
+impl Text {
+    /// `locale`: BCP 47 tag of the UI language ("ja", "ko", "zh-CN", ...): picks the CJK fallback for Han text.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, locale: &str) -> Text {
+        let (db, icon_family) = font_db();
+        let fonts = FontSystem::new_with_locale_and_db(locale.to_string(), db);
+        let cache = Cache::new(device);
+        // Web: blend in gamma space like the WebView did (the swapchain is a non-sRGB UNORM format).
+        let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, ColorMode::Web);
+        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let viewport = Viewport::new(device, &cache);
+        Text { fonts, swash: SwashCache::new(), atlas, renderer, viewport, buffers: HashMap::new(), preparing: false, icon_family, han: han_family(locale), prepared: false }
+    }
+
+    /// Whether menu glyphs can be drawn (an icon font is installed).
+    pub fn has_icons(&self) -> bool {
+        self.icon_family.is_some()
+    }
+
+    fn shaped(&mut self, text: &str, style: TextStyle) -> &(Buffer, [f32; 2]) {
+        let key = Key::of(text, style);
+        if !self.buffers.contains_key(&key) {
+            // Bounded: the dock shows a handful of strings; a language or DPI change starts over. Never while a
+            // frame is being prepared: its strings shaped a moment ago would be gone (that panicked the app).
+            if self.buffers.len() > 256 && !self.preparing {
+                self.buffers.clear();
+            }
+            let line = (style.size * 1.3).ceil();
+            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(style.size, line));
+            let (text, display) = match text.strip_prefix(DISPLAY) {
+                Some(t) => (t, true),
+                None => (text, false),
+            };
+            let family = match (&self.icon_family, style.icons) {
+                (Some(name), true) => Family::Name(name),
+                _ if display => Family::Name(INTER),
+                _ if has_han(text) => Family::Name(self.han),
+                _ => Family::Name(INTER),
+            };
+            // No hinting: outlines keep their shape instead of snapping to the pixel grid (the jagged, « pixelated »
+            // look); with the subpixel positions glyphon already uses this is the smooth macOS-style rendering.
+            let attrs = Attrs::new().family(family).weight(Weight(style.weight)).cache_key_flags(glyphon::cosmic_text::CacheKeyFlags::DISABLE_HINTING);
+            buffer.set_size(None, None);
+            buffer.set_text(text, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut self.fonts, false);
+            let width = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil();
+            // Sized to the text: a right-to-left line is aligned to the buffer's right edge.
+            buffer.set_size(Some(width + 1.0), Some(line));
+            buffer.shape_until_scroll(&mut self.fonts, false);
+            self.buffers.insert(key.clone(), (buffer, [width, line]));
+        }
+        &self.buffers[&key]
+    }
+
+    /// `[width, line height]` of `text`, px.
+    pub fn measure(&mut self, text: &str, style: TextStyle) -> [f32; 2] {
+        self.shaped(text, style).1
+    }
+
+    /// Shape and upload this frame's strings; false when there is nothing to draw.
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], draws: &[TextDraw]) {
+        // Room for this frame first, so nothing it shapes is dropped before it is drawn.
+        if self.buffers.len() + draws.len() > 256 {
+            self.buffers.clear();
+        }
+        self.preparing = true;
+        for d in draws {
+            self.shaped(&d.text, d.style);
+        }
+        self.preparing = false;
+        self.viewport.update(queue, Resolution { width: size[0], height: size[1] });
+        let areas = draws.iter().filter_map(|d| {
+            let (buffer, _) = self.buffers.get(&Key::of(&d.text, d.style))?;
+            let c = d.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Some(TextArea {
+                buffer,
+                left: d.x,
+                top: d.y,
+                scale: 1.0,
+                bounds: TextBounds { left: d.clip[0].floor() as i32, top: d.clip[1].floor() as i32, right: d.clip[2].ceil() as i32, bottom: d.clip[3].ceil() as i32 },
+                default_color: Color::rgba(c[0], c[1], c[2], c[3]),
+                custom_glyphs: &[],
+            })
+        });
+        self.prepared = self.renderer.prepare(device, queue, &mut self.fonts, &mut self.atlas, &self.viewport, areas, &mut self.swash).is_ok() && !draws.is_empty();
+    }
+
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.prepared {
+            let _ = self.renderer.render(&self.atlas, &self.viewport, pass);
+        }
+    }
+
+    /// After the frame: glyphs no longer used can leave the atlas.
+    pub(crate) fn trim(&mut self) {
+        self.atlas.trim();
+    }
+}
+
+/// The face Han text is set in, one font for the whole string. cosmic-text's own fallback took Yu Gothic Medium
+/// over YaHei Bold for a semibold « 简体中文 » and set 简 (not in Yu Gothic) in YaHei: two fonts in one word.
+fn han_family(locale: &str) -> &'static str {
+    if locale == "ja" { "Yu Gothic" } else { "Microsoft YaHei" }
+}
+
+fn has_han(text: &str) -> bool {
+    text.chars().any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn han_text_is_set_in_one_face() {
+        let (db, _) = load_font_db();
+        if !db.faces().any(|f| f.families.iter().any(|(n, _)| n == "Microsoft YaHei")) {
+            return; // No CJK fonts on this machine.
+        }
+        let mut fonts = FontSystem::new_with_locale_and_db("en".to_string(), db);
+        for text in ["简体中文", "日本語", "2026年12月6日"] {
+            assert!(has_han(text));
+            let mut b = Buffer::new(&mut fonts, Metrics::new(14.0, 18.0));
+            b.set_text(text, &Attrs::new().family(Family::Name(han_family("en"))).weight(Weight(600)), Shaping::Advanced, None);
+            b.shape_until_scroll(&mut fonts, false);
+            // Every Han character in one weight of one font (digits may come from Segoe UI, as in a browser).
+            let ids: Vec<_> = b.layout_runs().flat_map(|r| r.glyphs.iter().filter(|g| has_han(&text[g.start..g.end])).map(|g| g.font_id)).collect();
+            let looks: std::collections::HashSet<_> = ids.iter().map(|&id| fonts.db().face(id).map(|f| (f.families[0].0.clone(), f.weight))).collect();
+            assert_eq!(looks.len(), 1, "{text}: {looks:?}");
+        }
+        assert!(!has_han("Welcome to Lucent") && !has_han("العربية") && !has_han("한국어"));
+    }
+}
+
+
+#[cfg(test)]
+mod inter_face {
+    #[test]
+    fn the_embedded_inter_is_found_by_its_family_name() {
+        let (db, _) = super::load_font_db();
+        assert!(db.faces().any(|f| f.families.iter().any(|(n, _)| n == super::INTER)));
+    }
+}

@@ -1,0 +1,451 @@
+//! Integrated launcher (SearchWidget.tsx): installed apps (lucent-core `app_search`), typed local paths, a URL,
+//! power commands (Lock / Sleep / Restart / Shut down / New desktop; Restart and Shut down need a second Enter) and
+//! a web search row. ↑ / ↓ select · Enter opens · Esc closes. The open flyout takes the keyboard (`wants_focus`:
+//! the dock window drops WS_EX_NOACTIVATE while it is open).
+//
+// shortcut: the palette's calculator, window titles, clipboard texts and « kill » (hung apps) are not ported yet
+// (Step 3b); the rows below are the launcher itself.
+
+use lucent_core::win32::app_search::fold;
+use lucent_core::win32::power::PowerAction;
+use serde_json::Value;
+
+use super::answer::{self, Answer};
+use super::data::{flag, list, text};
+use super::caret::Caret;
+use super::say::{self, Say};
+use super::ui::{KeyIn, RED, Ui, glyph};
+use super::{Act, Cx, DockWidget, Need, Span, span_width};
+use crate::dock::Measure;
+use crate::ui::paint::Align;
+use crate::ui::theme::{Size, with_alpha};
+
+pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
+    (id == "search").then(|| Box::new(Search::default()) as Box<dyn DockWidget>)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cmd {
+    Power(PowerAction),
+    NewDesktop,
+}
+
+impl Cmd {
+    fn act(self) -> Act {
+        match self {
+            Cmd::Power(p) => Act::Power(p),
+            Cmd::NewDesktop => Act::NewDesktop,
+        }
+    }
+}
+
+const ACTIONS: &[(Cmd, &str, char, &[&str])] = &[
+    (Cmd::Power(PowerAction::Lock), "sysmenu.lock", '\u{E72E}', &["lock", "verrouiller", "bloquear", "sperren", "kilitle", "blocca", "vergrendelen"]),
+    (Cmd::Power(PowerAction::Sleep), "sysmenu.sleep", glyph::MOON, &["sleep", "veille", "suspend", "suspendre", "energiesparen", "uyku", "slaapstand"]),
+    (Cmd::Power(PowerAction::Restart), "sysmenu.restart", glyph::REFRESH, &["restart", "reboot", "redémarrer", "reiniciar", "neu starten", "riavvia", "opnieuw opstarten", "herstarten"]),
+    (Cmd::Power(PowerAction::Shutdown), "sysmenu.shutdown", glyph::POWER, &["shutdown", "shut down", "power off", "éteindre", "arrêter", "apagar", "herunterfahren", "spegni", "afsluiten", "uitschakelen"]),
+    (Cmd::NewDesktop, "palette.newDesktop", glyph::DESKTOPS, &["new desktop", "nouveau bureau", "virtual desktop", "bureau virtuel", "nuevo escritorio", "nieuw bureaublad"]),
+];
+
+/// A command word matches from 3 letters on, either way round (« redém » and « redémarrer maintenant »).
+fn matches_word(q: &str, words: &[&str]) -> bool {
+    let q = fold(q);
+    q.chars().count() >= 3 && words.iter().any(|w| {
+        let f = fold(w);
+        f.starts_with(&q) || q.starts_with(&f)
+    })
+}
+
+/// `C:\…`, `C:`, `d:/…`, `~\…`, `%VAR%…` (network shares are not listed).
+fn looks_like_path(q: &str) -> bool {
+    let b = q.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')) || q.starts_with('~') || q.starts_with('%')
+}
+
+/// `example.com`, `https://a.b/c` (no spaces, a dot-separated host).
+fn looks_like_url(q: &str) -> bool {
+    if q.is_empty() || q.contains(' ') {
+        return false;
+    }
+    let rest = q.strip_prefix("https://").or_else(|| q.strip_prefix("http://")).unwrap_or(q);
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'))
+}
+
+/// `encodeURIComponent`.
+pub(super) fn encode(q: &str) -> String {
+    q.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Item {
+    /// A computed answer, a dock setting said in words, a Windows settings page (`answer.rs`).
+    Answer(Answer),
+    /// A command said in words (`say.rs`).
+    Say(Say),
+    /// A widget of the catalog, added to the dock on Enter (its id).
+    Widget(&'static str),
+    /// A file or folder of the user's folders (`file_search`).
+    File { name: String, path: String, is_dir: bool },
+    Path { path: String, name: String, is_dir: bool, exact: bool },
+    App { name: String, path: String, folder: Option<String> },
+    Action(usize),
+    Url(String),
+    Web(String),
+}
+
+/// The query really says this command (a computed value, a setting in words, a path, a whole command word), not a guess
+/// from its first letters: the Start menu runs it on Enter before a loosely matching app.
+pub(super) fn said(item: &Item, q: &str) -> bool {
+    match item {
+        Item::Answer(Answer::Value { .. } | Answer::Tweak { .. }) | Item::Path { .. } | Item::Say(_) => true,
+        Item::Action(i) => ACTIONS[*i].3.iter().any(|w| fold(q.trim()).starts_with(&fold(w))),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Search {
+    pub(super) query: String,
+    caret: Caret,
+    selected: usize,
+    /// Key of the row waiting for its confirming second Enter.
+    armed: Option<String>,
+    /// The tile is the magnifying glass only: the flyout carries the input.
+    compact: bool,
+    rates_asked: bool,
+}
+
+impl Search {
+    pub(super) fn items(&self, cx: &Cx) -> Vec<Item> {
+        let q = self.query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let r = cx.data.get("search");
+        // Results for another query (still typing) are not shown.
+        let fresh = text(r, "query") == self.query;
+        let hits: &[Value] = if fresh { list(r, "hits") } else { &[] };
+        if looks_like_path(q) {
+            return hits
+                .iter()
+                .map(|h| Item::Path { path: text(h, "path").into(), name: text(h, "name").into(), is_dir: flag(h, "isDir"), exact: flag(h, "exact") })
+                .collect();
+        }
+        let rates: Option<std::collections::HashMap<String, f64>> = serde_json::from_value(cx.data.get("rates").clone()).ok();
+        let fr = cx.lang == lucent_core::i18n::Lang::Fr;
+        let answers = answer::answers(q, fr, chrono::Utc::now(), rates.as_ref());
+        // A setting both understood is listed once.
+        let says: Vec<Say> = say::rows(q, fr).into_iter().filter(|s| !answers.iter().any(|a| matches!(a, Answer::Tweak { tweak, .. } if s.act == Act::Tweak(tweak.clone())))).collect();
+        let said = |c: Cmd| says.iter().any(|s| s.act == c.act());
+        let actions: Vec<Item> = ACTIONS.iter().enumerate().filter(|(_, a)| matches_word(q, a.3) && !said(a.0)).map(|(i, _)| Item::Action(i)).collect();
+        let mut out: Vec<Item> = says.into_iter().map(Item::Say).chain(answers.into_iter().map(Item::Answer)).collect();
+        out.extend(hits
+            .iter()
+            .map(|h| Item::App { name: text(h, "name").into(), path: text(h, "path").into(), folder: h.get("folder").and_then(Value::as_str).map(str::to_string) })
+            );
+        let files: &[Value] = if fresh { list(r, "files") } else { &[] };
+        out.extend(files.iter().map(|h| Item::File { name: text(h, "name").into(), path: text(h, "path").into(), is_dir: flag(h, "isDir") }));
+        // Widgets work right inside search: « weather » offers to put the weather on the dock.
+        if q.chars().count() >= 3 {
+            out.extend(crate::picker::search(q, None, cx.lang, &cx.settings.disabled_modules).into_iter().take(2).map(|d| Item::Widget(d.id)));
+        }
+        out.extend(actions);
+        if looks_like_url(q) {
+            out.push(Item::Url(q.to_string()));
+        }
+        out.push(Item::Web(q.to_string()));
+        out
+    }
+
+    fn key_of(item: &Item) -> String {
+        match item {
+            Item::Path { path, .. } | Item::App { path, .. } => path.clone(),
+            Item::Action(i) => format!("a{i}"),
+            Item::Say(s) => format!("say:{:?}", s.act),
+            Item::Answer(a) => format!("ans:{a:?}"),
+            Item::Widget(id) => format!("w:{id}"),
+            Item::File { path, .. } => format!("f:{path}"),
+            Item::Url(_) => "url".into(),
+            Item::Web(_) => "web".into(),
+        }
+    }
+
+    /// Run a row. False: it waits for a second Enter (Restart, Shut down).
+    pub(super) fn run(&mut self, ui: &mut Ui, item: &Item) -> bool {
+        match item {
+            Item::Path { path, .. } => ui.act(Act::OpenPath(path.clone())),
+            Item::App { path, .. } => ui.act(Act::Launch(path.clone())),
+            Item::Action(i) => {
+                let cmd = ACTIONS[*i].0;
+                let confirm = matches!(cmd, Cmd::Power(PowerAction::Restart | PowerAction::Shutdown));
+                let key = Self::key_of(item);
+                if confirm && self.armed.as_deref() != Some(&key) {
+                    self.armed = Some(key);
+                    return false;
+                }
+                ui.act(cmd.act());
+            }
+            Item::Say(s) => {
+                let key = Self::key_of(item);
+                if s.confirm && self.armed.as_deref() != Some(&key) {
+                    self.armed = Some(key);
+                    return false;
+                }
+                ui.act(s.act.clone());
+            }
+            Item::Answer(Answer::Value { copy, .. }) => ui.act(Act::CopyText(copy.clone())),
+            Item::Answer(Answer::Tweak { tweak, .. }) => ui.act(Act::Tweak(tweak.clone())),
+            Item::Answer(Answer::Page { uri, .. }) => ui.act(Act::Open((*uri).into())),
+            Item::Widget(id) => ui.act(Act::AddWidget(id)),
+            // A folder opens in Explorer, a file in its own app.
+            Item::File { path, is_dir: true, .. } => ui.act(Act::OpenPath(path.clone())),
+            Item::File { path, .. } => ui.act(Act::Open(path.clone())),
+            Item::Url(u) => ui.act(Act::Open(if u.starts_with("http://") || u.starts_with("https://") { u.clone() } else { format!("https://{u}") })),
+            Item::Web(q) => ui.act(Act::Open(format!("https://www.bing.com/search?q={}", encode(q)))),
+        }
+        true
+    }
+
+    /// One result row in `b` (the bar's search and the Start menu). True: clicked.
+    pub(super) fn draw_item(&self, ui: &mut Ui, item: &Item, b: [f32; 4], selected: bool) -> bool {
+        let cx = ui.cx;
+        let (text_c, muted_c, track, hover) = (cx.theme.text, cx.theme.muted, cx.theme.track, cx.theme.card_hover);
+        let (font, small) = (cx.size.font, cx.size.small);
+        let is_armed = self.armed.as_deref() == Some(&Self::key_of(item));
+        if selected {
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], if is_armed { with_alpha(RED, 0.25) } else { hover }).radius(8.0));
+        }
+        let clicked = ui.row(b);
+        let cy = b[1] + b[3] / 2.0;
+        let icon = [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
+        let tx = 8.0 + 24.0 + 10.0;
+        let tw = b[2] - tx - 8.0;
+        let (title, sub, g): (String, String, Option<char>) = match item {
+            Item::App { name, path, folder } => {
+                ui.app_icon(path, icon);
+                (name.clone(), folder.clone().unwrap_or_else(|| cx.t("search.app").into()), None)
+            }
+            Item::Path { name, path, is_dir, exact } => {
+                let title = if *exact && *is_dir { cx.tf("search.openFolder", &[("name", name)]) } else { name.clone() };
+                (title, path.clone(), Some(if *is_dir { glyph::FOLDER } else { glyph::DOC }))
+            }
+            Item::Action(k) => {
+                let (_, label, g, _) = ACTIONS[*k];
+                let title = if is_armed { cx.tf("palette.confirm", &[("action", cx.t(label))]) } else { cx.t(label).to_string() };
+                (title, cx.t("palette.command").into(), Some(g))
+            }
+            Item::Say(s) => {
+                let title = if is_armed { cx.tf("palette.confirm", &[("action", &s.title)]) } else { s.title.clone() };
+                (title, cx.t("palette.command").into(), Some('\u{E945}'))
+            }
+            Item::Answer(Answer::Value { title, sub, .. }) => (title.clone(), sub.clone(), Some('\u{E8EF}')),
+            Item::Answer(Answer::Tweak { title, sub, .. }) => (title.clone(), sub.clone(), Some('\u{E790}')),
+            Item::Answer(Answer::Page { title, .. }) => (title.clone(), if cx.lang == lucent_core::i18n::Lang::Fr { "Paramètres Windows".into() } else { "Windows settings".into() }, Some('\u{E713}')),
+            Item::File { name, path, is_dir } => {
+                let folder = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                if *is_dir {
+                    (name.clone(), folder, Some(glyph::FOLDER))
+                } else {
+                    // The shell's own thumbnail: a picture or a video shows its first frame.
+                    ui.app_icon(path, icon);
+                    (name.clone(), folder, None)
+                }
+            }
+            Item::Widget(id) => {
+                let fr = cx.lang == lucent_core::i18n::Lang::Fr;
+                let name = crate::picker::widget_name(cx.lang, id);
+                (if fr { format!("Ajouter « {name} » au dock") } else { format!("Add {name} to the dock") }, "Widget".into(), Some(glyph::ADD))
+            }
+            Item::Url(u) => (cx.tf("search.openUrl", &[("url", u)]), String::new(), Some(glyph::GLOBE)),
+            Item::Web(q) => (cx.tf("search.web", &[("q", q)]), String::new(), Some(glyph::SEARCH)),
+        };
+        if let Some(g) = g {
+            ui.quad(lucent_render::Quad::new(icon[0], icon[1], 24.0, 24.0, track).radius(6.0));
+            ui.glyph(g, 13.0, icon[0] + 12.0, cy, if is_armed { RED } else { text_c });
+        }
+        if sub.is_empty() {
+            ui.label(&title, font, 500, ui.at(b, tx, tw), tw, cy, Align::Start, text_c);
+        } else {
+            ui.label(&title, font, 500, ui.at(b, tx, tw), tw, cy - crate::widgets::ls(7.0), Align::Start, text_c);
+            ui.label(&sub, small, 400, ui.at(b, tx, tw), tw, cy + crate::widgets::ls(8.0), Align::Start, muted_c);
+        }
+        clicked
+    }
+
+    pub(super) fn set_query(&mut self, ui: &mut Ui, q: String) {
+        self.query = q;
+        self.selected = 0;
+        self.armed = None;
+        if !self.query.trim().is_empty() {
+            ui.act(Act::Search(self.query.clone()));
+            // Money: the day's rates, once per run (they change once a day).
+            if answer::wants_rates(&self.query) && !self.rates_asked {
+                self.rates_asked = true;
+                ui.act(Act::Rates);
+            }
+        }
+        ui.moving = true;
+    }
+}
+
+impl DockWidget for Search {
+    fn width(&mut self, _cx: &Cx, _m: &mut dyn Measure, span: Span, size: &Size) -> f32 {
+        // 1x1: only the magnifying glass (`fit="icon"`).
+        if span == Span::One { 8.0 + 24.0 + 8.0 } else { span_width(size, span) }
+    }
+
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
+        let cx = ui.cx;
+        let (muted, faint, text_c, accent) = (cx.theme.muted, cx.theme.faint, cx.theme.text, cx.theme.accent);
+        if ui.card(r, true) {
+            ui.toggle_flyout = true;
+        }
+        let cy = r[1] + r[3] / 2.0;
+        self.compact = span == Span::One;
+        if span == Span::One {
+            ui.glyph(glyph::SEARCH, 15.0, r[0] + r[2] / 2.0, cy, muted);
+            return;
+        }
+        ui.glyph(glyph::SEARCH, 15.0, ui.at(r, 8.0, 24.0) + 12.0, cy, muted);
+        let x = 8.0 + 24.0 + 8.0;
+        let w = r[2] - x - 10.0;
+        let font = cx.size.font;
+        if self.query.is_empty() {
+            ui.label(cx.t("search.placeholder"), font, 400, ui.at(r, x, w), w, cy, Align::Start, faint);
+            if ui.open {
+                let cx0 = ui.at(r, x, 1.5);
+                ui.quad(lucent_render::Quad::new(cx0, cy - font * 0.6, 1.5, font * 1.2, accent));
+            }
+        } else {
+            let tw = ui.label(&self.query, font, 400, ui.at(r, x, w), w, cy, Align::Start, text_c);
+            if ui.open {
+                let cx0 = if ui.rtl() { r[0] + r[2] - x - tw - 2.0 } else { r[0] + x + tw + 1.0 };
+                ui.quad(lucent_render::Quad::new(cx0, cy - font * 0.6, 1.5, font * 1.2, accent));
+            }
+        }
+    }
+
+    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
+        Some(380.0)
+    }
+
+    fn opened(&mut self, _acts: &mut Vec<Act>) {
+        self.selected = 0;
+        self.armed = None;
+    }
+
+    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        // Keys first: the rows below show their result this frame.
+        for k in ui.keys() {
+            let items = self.items(cx);
+            let mut q = self.query.clone();
+            if self.caret.key(&mut q, &k) {
+                if q != self.query {
+                    self.set_query(ui, q);
+                }
+                continue;
+            }
+            match k {
+                KeyIn::Down if !items.is_empty() => {
+                    self.selected = (self.selected + 1) % items.len();
+                    self.armed = None;
+                }
+                KeyIn::Up if !items.is_empty() => {
+                    self.selected = (self.selected + items.len() - 1) % items.len();
+                    self.armed = None;
+                }
+                KeyIn::Enter => {
+                    if let Some(item) = items.get(self.selected.min(items.len().saturating_sub(1))).cloned() {
+                        if self.run(ui, &item) {
+                            self.query.clear();
+                            ui.close_flyout = true;
+                        }
+                    }
+                }
+                KeyIn::Escape => {
+                    ui.close_flyout = true;
+                }
+                _ => {}
+            }
+        }
+        let (muted_c, faint) = (cx.theme.muted, cx.theme.faint);
+        let (font, small) = (cx.size.font, cx.size.small);
+        let mut y = r[1];
+        // The input row: the 1x1 tile has none of its own (wider tiles type in the tile).
+        if self.compact {
+            ui.text_field([r[0], y, r[2], 34.0], &self.query, cx.t("search.placeholder"), Some(&mut self.caret), font);
+            y += 40.0;
+        }
+        let items = self.items(cx);
+        let q = self.query.trim().to_string();
+        if q.is_empty() {
+            ui.label(cx.t("search.hint"), small, 400, r[0], r[2], y + 8.0, Align::Start, faint);
+            return y + 16.0 - r[1];
+        }
+        let looks_path = looks_like_path(&q);
+        let none = if looks_path { items.is_empty() } else { items.iter().all(|i| matches!(i, Item::Web(_) | Item::Url(_) | Item::Action(_) | Item::Answer(_) | Item::Say(_) | Item::Widget(_))) };
+        if none && text(cx.data.get("search"), "query") == self.query {
+            ui.label(cx.t(if looks_path { "search.noPath" } else { "search.noResults" }), small, 400, r[0], r[2], y + 10.0, Align::Start, muted_c);
+            y += 24.0;
+        }
+        self.selected = self.selected.min(items.len().saturating_sub(1));
+        let row_h = 40.0;
+        let list_h = (items.len() as f32 * row_h).min(row_h * 8.0);
+        let mut clicked = None;
+        let sel = self.selected;
+        ui.scroll(1, [r[0], y, r[2], list_h], items.len() as f32 * row_h, |ui, off| {
+            for (i, item) in items.iter().enumerate() {
+                let ry = y + i as f32 * row_h - off;
+                let b = [r[0], ry, r[2], row_h - 2.0];
+                if ry + row_h < y || ry > y + list_h {
+                    continue;
+                }
+                if self.draw_item(ui, item, b, i == sel) {
+                    clicked = Some(i);
+                }
+            }
+        });
+        if let Some(i) = clicked {
+            self.selected = i;
+            if self.run(ui, &items[i]) {
+                self.query.clear();
+                ui.close_flyout = true;
+            }
+        }
+        y += list_h + 6.0;
+        ui.label(cx.t("search.hint"), small, 400, r[0], r[2], y + 8.0, Align::Start, faint);
+        y + 16.0 - r[1]
+    }
+
+    fn needs(&self, open: bool) -> Vec<Need> {
+        if open { vec![Need::AppIndex] } else { Vec::new() }
+    }
+
+    fn wants_focus(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_urls_and_commands_are_told_apart() {
+        for p in [r"C:\Projects", "C:", "d:/x", "~", "%APPDATA%"] {
+            assert!(looks_like_path(p), "{p}");
+        }
+        assert!(!looks_like_path(r"\\server\share") && !looks_like_path("chrome"));
+        assert!(looks_like_url("example.com") && looks_like_url("https://a.b/c?d=1") && looks_like_url("localhost.test:8080/x"));
+        assert!(!looks_like_url("hello world") && !looks_like_url("notepad") && !looks_like_url("a..b"));
+        assert!(matches_word("redém", ACTIONS[2].3) && matches_word("shutdown now", ACTIONS[3].3));
+        assert!(!matches_word("re", ACTIONS[2].3));
+        assert_eq!(encode("a b&é"), "a%20b%26%C3%A9");
+    }
+}
