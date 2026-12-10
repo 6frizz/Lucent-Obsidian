@@ -44,7 +44,7 @@ if ($From -ne "none") {
     Check "Lucent 2.1.6 makes its database" (Wait-For 60 { Test-Path "$env:APPDATA\lucent\lucent.db" })
     Start-Sleep 25
     # A finished setup and a look of its own, as a real user has.
-    taskkill /IM lucent.exe 2>$null | Out-Null
+    cmd /c "taskkill /IM lucent.exe >nul 2>&1"
     Check "Lucent 2.1.6 closes" (Wait-For 20 { @(Get-Process lucent -ErrorAction SilentlyContinue).Count -eq 0 })
     @"
 import json, os, sqlite3
