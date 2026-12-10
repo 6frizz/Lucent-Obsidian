@@ -66,6 +66,48 @@ impl Painter {
         out
     }
 
+    /// Fade what was painted since `from` (quads, texts) at the left and right ends of `r`, over `widths` (CSS px; 0 =
+    /// a plain end). A shape in a fade is drawn in slices, each more see-through, so it works over live glass too.
+    pub fn fade_ends(&mut self, m: &mut dyn Measure, from: (usize, usize), r: [f32; 4], widths: [f32; 2]) {
+        const SLICES: usize = 14;
+        let s = self.s;
+        let (l, rr) = ((r[0] * s).round(), ((r[0] + r[2]) * s).round());
+        let (fl, fr) = ((widths[0] * s).round(), (widths[1] * s).round());
+        if fl + fr < 1.0 || fl + fr > rr - l {
+            return;
+        }
+        // (left, right, alpha), left to right.
+        let mut parts = vec![(l + fl, rr - fr, 1.0)];
+        for i in 0..SLICES {
+            let (a, b) = (i as f32 / SLICES as f32, (i + 1) as f32 / SLICES as f32);
+            let t = (a + b) / 2.0;
+            let alpha = t * t * (3.0 - 2.0 * t);
+            parts.push((l + (a * fl).round(), l + (b * fl).round(), alpha));
+            parts.push((rr - (b * fr).round(), rr - (a * fr).round(), alpha));
+        }
+        parts.retain(|p| p.1 > p.0);
+        let cut = |x0: f32, x1: f32, clip: [f32; 4]| {
+            parts.iter().filter(move |p| p.0 < x1 && p.1 > x0).map(move |p| ([clip[0].max(p.0), clip[1], clip[2].min(p.1), clip[3]], p.2)).filter(|(c, _)| c[2] > c[0])
+        };
+        for q in self.quads.split_off(from.0) {
+            let pad = q.shape[2] * 2.0 + 1.0;
+            let (x0, x1) = (q.rect[0] - pad, q.rect[0] + q.rect[2] + pad);
+            if x0 >= l + fl && x1 <= rr - fr {
+                self.quads.push(q);
+            } else {
+                self.quads.extend(cut(x0, x1, q.clip).map(|(clip, a)| q.clipped(clip).opacity(q.shape[3] * a)));
+            }
+        }
+        for t in self.texts.split_off(from.1) {
+            let (x0, x1) = (t.x - 2.0, t.x + m.measure(&t.text, t.style)[0] + 2.0);
+            if x0 >= l + fl && x1 <= rr - fr {
+                self.texts.push(t);
+            } else {
+                self.texts.extend(cut(x0, x1, t.clip).map(|(clip, a)| TextDraw { text: t.text.clone(), style: t.style, x: t.x, y: t.y, color: [t.color[0], t.color[1], t.color[2], t.color[3] * a], clip }));
+            }
+        }
+    }
+
     pub fn quad(&mut self, mut q: Quad) {
         let s = self.s;
         q.rect = q.rect.map(|v| v * s);
@@ -157,6 +199,33 @@ mod tests {
         assert_eq!(ellipsize("abc", 30.0, w), "abc");
         assert_eq!(ellipsize("abcdef", 40.0, w), "abc…");
         assert_eq!(ellipsize("abcdef", 5.0, w), "");
+    }
+
+    #[test]
+    fn ends_fade_in_slices_without_gaps() {
+        struct M;
+        impl Measure for M {
+            fn measure(&mut self, t: &str, _: TextStyle) -> [f32; 2] {
+                [t.len() as f32 * 10.0, 10.0]
+            }
+            fn has_icons(&self) -> bool {
+                true
+            }
+        }
+        let mut p = Painter::new(1.0, (200.0, 50.0));
+        let r = [10.0, 0.0, 100.0, 50.0];
+        p.clipped(r, |p| {
+            p.quad(Quad::new(0.0, 0.0, 60.0, 20.0, [1.0; 4]));
+            p.quad(Quad::new(50.0, 0.0, 10.0, 20.0, [1.0; 4]));
+            p.text(&mut M, "abcde", 10.0, 400, false, 0.0, 10.0, false, [1.0; 4]);
+        });
+        p.fade_ends(&mut M, (0, 0), r, [28.0, 0.0]);
+        // The shape over the end: 14 slices and the rest, side by side, always less see-through. The inner one: whole.
+        let mut cut: Vec<_> = p.quads[..15].iter().map(|q| (q.clip[0], q.clip[2], q.shape[3])).collect();
+        cut.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!((cut[0].0, p.quads.len(), p.texts.len()), (10.0, 16, 15));
+        assert!(cut.windows(2).all(|w| w[0].1 == w[1].0 && w[0].2 < w[1].2), "{cut:?}");
+        assert_eq!((cut[14].2, p.quads[15].shape[3]), (1.0, 1.0));
     }
 
     #[test]

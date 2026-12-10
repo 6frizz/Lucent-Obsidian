@@ -191,7 +191,7 @@ pub fn start_entries(lang: Lang, has_picture: bool) -> Vec<Entry> {
 /// On the Start button or the bar itself.
 pub fn dock_entries(lang: Lang) -> Vec<Entry> {
     vec![
-        entry(Action::Undo, if lang == Lang::Fr { "Annuler la dernière action" } else { "Undo last change" }, '\u{E7A7}', true, false),
+        entry(Action::Undo, i18n::bi(lang, "Annuler la dernière action", "Undo last change"), '\u{E7A7}', true, false),
         entry(Action::AddWidgets, i18n::ui(lang, "menu.addWidgets"), '\u{E710}', true, false),
         entry(Action::TaskManager, i18n::ui(lang, "winx.taskmgr"), '\u{E9D9}', true, false),
         entry(Action::Settings, i18n::dock(lang, Dock::Settings), '\u{E713}', true, false), entry(Action::Quit, i18n::dock(lang, Dock::RestoreQuit), '\u{E7E8}', true, true)]

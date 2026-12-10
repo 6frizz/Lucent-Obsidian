@@ -774,7 +774,7 @@ impl Lang {
     }
 }
 mod dict;
-pub use dict::{ui, ui_dyn, ui_fill};
+pub use dict::{bi, ui, ui_dyn, ui_fill};
 
 #[cfg(test)]
 mod tests {

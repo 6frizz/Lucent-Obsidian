@@ -77,7 +77,8 @@ pub struct Text {
     fonts: FontSystem,
     swash: SwashCache,
     atlas: TextAtlas,
-    renderer: TextRenderer,
+    /// One per layer (`GlassRenderer::render`): the strings under the menu, then its own.
+    renderers: [TextRenderer; 2],
     viewport: Viewport,
     /// Shaped buffers by string + style, with their measured `[width, line height]`.
     buffers: HashMap<Key, (Buffer, [f32; 2])>,
@@ -86,7 +87,7 @@ pub struct Text {
     icon_family: Option<String>,
     /// `han_family` of the UI language.
     han: &'static str,
-    prepared: bool,
+    prepared: [bool; 2],
 }
 
 /// The curated font database (missing files are skipped: Windows N editions, older builds).
@@ -123,9 +124,9 @@ impl Text {
         let cache = Cache::new(device);
         // Web: blend in gamma space like the WebView did (the swapchain is a non-sRGB UNORM format).
         let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, ColorMode::Web);
-        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let renderers = std::array::from_fn(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
         let viewport = Viewport::new(device, &cache);
-        Text { fonts, swash: SwashCache::new(), atlas, renderer, viewport, buffers: HashMap::new(), preparing: false, icon_family, han: han_family(locale), prepared: false }
+        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: HashMap::new(), preparing: false, icon_family, han: han_family(locale), prepared: [false; 2] }
     }
 
     /// Whether menu glyphs can be drawn (an icon font is installed).
@@ -173,8 +174,8 @@ impl Text {
         self.shaped(text, style).1
     }
 
-    /// Shape and upload this frame's strings; false when there is nothing to draw.
-    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], draws: &[TextDraw]) {
+    /// Shape and upload this frame's strings; those from `over` on are the top layer.
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], draws: &[TextDraw], over: usize) {
         // Room for this frame first, so nothing it shapes is dropped before it is drawn.
         if self.buffers.len() + draws.len() > 256 {
             self.buffers.clear();
@@ -185,25 +186,28 @@ impl Text {
         }
         self.preparing = false;
         self.viewport.update(queue, Resolution { width: size[0], height: size[1] });
-        let areas = draws.iter().filter_map(|d| {
-            let (buffer, _) = self.buffers.get(&Key::of(&d.text, d.style))?;
-            let c = d.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-            Some(TextArea {
-                buffer,
-                left: d.x,
-                top: d.y,
-                scale: 1.0,
-                bounds: TextBounds { left: d.clip[0].floor() as i32, top: d.clip[1].floor() as i32, right: d.clip[2].ceil() as i32, bottom: d.clip[3].ceil() as i32 },
-                default_color: Color::rgba(c[0], c[1], c[2], c[3]),
-                custom_glyphs: &[],
-            })
-        });
-        self.prepared = self.renderer.prepare(device, queue, &mut self.fonts, &mut self.atlas, &self.viewport, areas, &mut self.swash).is_ok() && !draws.is_empty();
+        let (under, top) = draws.split_at(over);
+        for (n, layer) in [under, top].into_iter().enumerate() {
+            let areas = layer.iter().filter_map(|d| {
+                let (buffer, _) = self.buffers.get(&Key::of(&d.text, d.style))?;
+                let c = d.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                Some(TextArea {
+                    buffer,
+                    left: d.x,
+                    top: d.y,
+                    scale: 1.0,
+                    bounds: TextBounds { left: d.clip[0].floor() as i32, top: d.clip[1].floor() as i32, right: d.clip[2].ceil() as i32, bottom: d.clip[3].ceil() as i32 },
+                    default_color: Color::rgba(c[0], c[1], c[2], c[3]),
+                    custom_glyphs: &[],
+                })
+            });
+            self.prepared[n] = self.renderers[n].prepare(device, queue, &mut self.fonts, &mut self.atlas, &self.viewport, areas, &mut self.swash).is_ok() && !layer.is_empty();
+        }
     }
 
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.prepared {
-            let _ = self.renderer.render(&self.atlas, &self.viewport, pass);
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, layer: usize) {
+        if self.prepared[layer] {
+            let _ = self.renderers[layer].render(&self.atlas, &self.viewport, pass);
         }
     }
 

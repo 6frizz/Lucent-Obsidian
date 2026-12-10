@@ -2,7 +2,6 @@
 //! of its first apps; a click opens a grid that launches them, « Add apps » lists the installed apps to pick from.
 //! Stored in the note `folder:<instance>`: `{ "picture": "<widget_media file>" | null, "apps": [{ name, path }] }`.
 
-use lucent_core::i18n::Lang;
 use lucent_render::Quad;
 use serde_json::{Value, json};
 
@@ -75,11 +74,7 @@ fn to_json(c: &Config) -> String {
     json!({ "picture": c.picture, "apps": apps, "ratio": c.ratio }).to_string()
 }
 
-// shortcut: French + English inline (the shared translations.ts has no folder keys yet); add `folder.*` keys there
-// for the other 12 languages.
-pub(super) fn s(lang: Lang, fr: &'static str, en: &'static str) -> &'static str {
-    if lang == Lang::Fr { fr } else { en }
-}
+pub(super) use lucent_core::i18n::bi as s;
 
 #[derive(Default)]
 pub struct Folder {

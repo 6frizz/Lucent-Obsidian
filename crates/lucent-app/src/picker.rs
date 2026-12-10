@@ -430,7 +430,7 @@ impl Picker {
             let grid = [pane[0], top, pw, bottom - top];
             if results.is_empty() {
                 // An empty category with no search: its widgets are all turned off in Settings › Modules.
-                let msg = if query.trim().is_empty() { "Les widgets de cette catégorie sont désactivés dans Paramètres › Modules.".to_string() } else { ui_fill(lang, "picker.noMatch", &[("query", &query)]) };
+                let msg = if query.trim().is_empty() { lucent_core::i18n::ui(lang, "picker.categoryOff").to_string() } else { ui_fill(lang, "picker.noMatch", &[("query", &query)]) };
                 ui.label(&msg, 13.0, 400, grid[0], pw, top + 60.0, Align::Center, t.muted);
             }
             let rows = results.len().div_ceil(2) as f32;

@@ -40,6 +40,8 @@ pub fn prepare(hwnd: HWND, exclude_from_capture: bool) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
         }
         let _ = SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA);
+        // A theming tool sets its blur whenever it notices the window: cleared again every second (`overlay_proc`).
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), OVERLAY_SUBCLASS, 1000, None);
         // Right away, before the first present: DXGI must see the desktop behind the glass, never the glass.
         if exclude_from_capture {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -98,6 +100,42 @@ pub fn restore_if_minimized(hwnd: HWND, r: RECT) -> bool {
 
 const OVERLAY_SUBCLASS: usize = 0x4C44; // "LD"
 
+/// Takes off any blur Windows paints behind this window. Lucent never asks for one, but theming tools give acrylic to
+/// every window, and the dock's is screen-wide and mostly empty: half the screen was blurred. Cutting the window with
+/// SetWindowRgn does not help, acrylic ignores the region (measured on build 26300).
+fn clear_foreign_blur(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DWM_BB_ENABLE, DWM_BLURBEHIND, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::UI::Controls::MARGINS;
+    use windows::core::{BOOL, s, w};
+    /// WINDOWCOMPOSITIONATTRIBDATA (undocumented, hence resolved at run time).
+    #[repr(C)]
+    struct Attribute {
+        id: u32,
+        data: *mut core::ffi::c_void,
+        size: usize,
+    }
+    type SetAttribute = unsafe extern "system" fn(HWND, *mut Attribute) -> BOOL;
+    static SET: std::sync::OnceLock<Option<SetAttribute>> = std::sync::OnceLock::new();
+    const WCA_ACCENT_POLICY: u32 = 19;
+    unsafe {
+        let set = SET.get_or_init(|| {
+            let f = GetProcAddress(GetModuleHandleW(w!("user32.dll")).ok()?, s!("SetWindowCompositionAttribute"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetAttribute>(f))
+        });
+        if let Some(set) = set {
+            // ACCENT_POLICY, all zero = ACCENT_DISABLED.
+            let mut accent = [0u32; 4];
+            let _ = set(hwnd, &mut Attribute { id: WCA_ACCENT_POLICY, data: accent.as_mut_ptr().cast(), size: std::mem::size_of_val(&accent) });
+        }
+        // Refused before Windows 11 22H2, which has no such backdrop.
+        let none = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const none).cast(), std::mem::size_of_val(&none) as u32);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+        let _ = DwmEnableBlurBehindWindow(hwnd, &DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE, ..Default::default() });
+    }
+}
+
 /// Every overlay window's subclass. The dark « band » over the dock (Step 3a, 400 x 12 px) was Windows' classic
 /// caption: activating the dock (a keyboard flyout, the Start menu) or losing activation sent WM_NCACTIVATE, and
 /// DefWindowProc painted the title bar on the layered window. lParam -1 = « do not repaint the non-client area »
@@ -106,6 +144,16 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: windows::Wi
     use windows::Win32::UI::Shell::DefSubclassProc;
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE {
         return unsafe { DefSubclassProc(hwnd, msg, wparam, windows::Win32::Foundation::LPARAM(-1)) };
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, WM_SHOWWINDOW, WM_TIMER};
+    if msg == WM_TIMER && wparam.0 == OVERLAY_SUBCLASS {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            clear_foreign_blur(hwnd);
+        }
+        return Default::default();
+    }
+    if msg == WM_SHOWWINDOW && wparam.0 != 0 {
+        clear_foreign_blur(hwnd);
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
@@ -338,6 +386,57 @@ mod tests {
         // The style winit left on the live dock (measured: 0x16CB0000) becomes a bare visible popup.
         assert_eq!(overlay_style(0x16CB_0000), 0x9600_0000);
         assert_eq!(overlay_style(overlay_style(0x16CB_0000)), 0x9600_0000);
+    }
+
+    /// Live: draws two small windows for 4 s. Windows 11 22H2+ (the backdrop it forces).
+    #[test]
+    #[ignore]
+    fn live_foreign_blur_is_cleared() {
+        use windows::Win32::Graphics::Dwm::{DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        use windows::Win32::UI::Controls::MARGINS;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WINDOW_STYLE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP};
+        use windows::core::w;
+        let pump = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let pixel = || unsafe {
+            let dc = GetDC(None);
+            let c = GetPixel(dc, 300, 300).0;
+            ReleaseDC(None, dc);
+            c
+        };
+        unsafe {
+            // SS_WHITERECT: what is behind the overlay is plain white.
+            let back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!(""), WS_POPUP | WINDOW_STYLE(6), 200, 200, 200, 200, None, None, None, None).unwrap();
+            show_no_activate(back);
+            let over = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, w!("Static"), w!(""), WS_POPUP, 200, 200, 200, 200, None, None, None, None).unwrap();
+            prepare(over, false);
+            show_no_activate(over);
+            pump(500);
+            let clear = pixel();
+            let (dark, acrylic) = (1i32, DWMSBT_TRANSIENTWINDOW);
+            let _ = DwmSetWindowAttribute(over, windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+            DwmSetWindowAttribute(over, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const acrylic).cast(), 4).unwrap();
+            DwmExtendFrameIntoClientArea(over, &MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }).unwrap();
+            // Not pumped: the overlay's own timer cannot run yet.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let blurred = pixel();
+            pump(2000);
+            let after = pixel();
+            let _ = DestroyWindow(over);
+            let _ = DestroyWindow(back);
+            eprintln!("clear {clear:06X}, blurred {blurred:06X}, after {after:06X}");
+            assert_ne!(blurred, clear, "the backdrop did not show: the check proves nothing");
+            assert_eq!(after, clear);
+        }
     }
 
     #[test]

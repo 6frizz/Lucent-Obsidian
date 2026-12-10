@@ -43,10 +43,6 @@ const ICON: f32 = 44.0;
 
 struct Hub;
 
-fn fr(cx: &Cx) -> bool {
-    cx.lang == lucent_core::i18n::Lang::Fr
-}
-
 impl DockWidget for Hub {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
@@ -62,13 +58,11 @@ impl DockWidget for Hub {
         ui.glyph(glyph::GAME, 18.0, ui.at(r, 10.0, 18.0) + 9.0, cy, accent);
         let x = 10.0 + 18.0 + 8.0;
         let w = r[2] - x - 10.0;
-        ui.label(if fr(cx) { "Jeux" } else { "Games" }, cx.size.font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0), Align::Start, cx.theme.text);
+        ui.label(lucent_core::i18n::bi(cx.lang, "Jeux", "Games"), cx.size.font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0), Align::Start, cx.theme.text);
         let line = if cx.settings.game_mode {
-            if fr(cx) { "Mode jeu actif" } else { "Game mode on" }
-        } else if fr(cx) {
-            "Mode jeu coupé"
+            lucent_core::i18n::bi(cx.lang, "Mode jeu actif", "Game mode on")
         } else {
-            "Game mode off"
+            lucent_core::i18n::bi(cx.lang, "Mode jeu coupé", "Game mode off")
         };
         ui.label(line, cx.size.small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0), Align::Start, cx.theme.muted);
     }
@@ -83,23 +77,21 @@ impl DockWidget for Hub {
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
-        let fr = fr(cx);
         let data = cx.data.get("games");
         let games = data.as_array().map_or(&[][..], Vec::as_slice);
         let (text_c, muted, faint) = (cx.theme.text, cx.theme.muted, cx.theme.faint);
         let mut y = r[1];
-        ui.label(if fr { "Jeux" } else { "Games" }, cx.size.font, 600, r[0], r[2], y + 9.0, Align::Start, text_c);
+        ui.label(lucent_core::i18n::bi(cx.lang, "Jeux", "Games"), cx.size.font, 600, r[0], r[2], y + 9.0, Align::Start, text_c);
         if !games.is_empty() {
             let n = games.len().to_string();
             ui.label_ltr(&n, cx.size.small, 500, r[0], r[2], y + 9.0, if cx.rtl { Align::Start } else { Align::End }, muted);
         }
         y += 24.0;
         if games.is_empty() {
-            let line = match (data.is_null(), fr) {
-                (true, true) => "Recherche des jeux…",
-                (true, false) => "Looking for games…",
-                (false, true) => "Aucun jeu trouvé (Steam, Epic, Riot, Battle.net…)",
-                (false, false) => "No games found (Steam, Epic, Riot, Battle.net…)",
+            let line = if data.is_null() {
+                lucent_core::i18n::bi(cx.lang, "Recherche des jeux…", "Looking for games…")
+            } else {
+                lucent_core::i18n::bi(cx.lang, "Aucun jeu trouvé (Steam, Epic, Riot, Battle.net…)", "No games found (Steam, Epic, Riot, Battle.net…)")
             };
             ui.label(line, 12.0, 400, r[0], r[2], y + 24.0, Align::Center, muted);
             y += 48.0;
@@ -135,16 +127,16 @@ impl DockWidget for Hub {
         ui.hairline(r[0], y, r[2]);
         y += 8.0;
         let on = cx.settings.game_mode;
-        ui.label(if fr { "Mode jeu" } else { "Game mode" }, 12.5, 600, ui.at(r, 4.0, r[2] - 50.0), r[2] - 50.0, y + 10.0, Align::Start, text_c);
+        ui.label(lucent_core::i18n::bi(cx.lang, "Mode jeu", "Game mode"), 12.5, 600, ui.at(r, 4.0, r[2] - 50.0), r[2] - 50.0, y + 10.0, Align::Start, text_c);
         if ui.toggle(ui.at(r, r[2] - 38.0, 34.0), y + 10.0, on) {
             ui.act(Act::Tweak(Tweak::Flag("game", !on)));
         }
         y += 24.0;
-        let hint = if fr {
-            "Devant un jeu, le dock se retire de tous les écrans et Lucent passe en mode efficacité : rien n'est relevé, la mémoire est rendue à Windows."
-        } else {
-            "With a game in front, the dock steps back on every screen and Lucent goes into efficiency mode: nothing is polled, its memory goes back to Windows."
-        };
+        let hint = lucent_core::i18n::bi(
+            cx.lang,
+            "Devant un jeu, le dock se retire de tous les écrans et Lucent passe en mode efficacité : rien n'est relevé, la mémoire est rendue à Windows.",
+            "With a game in front, the dock steps back on every screen and Lucent goes into efficiency mode: nothing is polled, its memory goes back to Windows.",
+        );
         y += ui.wrapped(hint, 10.5, 400, r[0] + 4.0, r[2] - 8.0, y, 14.0, faint);
         y - r[1]
     }

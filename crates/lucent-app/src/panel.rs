@@ -416,7 +416,7 @@ impl Panel {
             self.dirty = false;
             self.last_scene = scene;
             self.window.pre_present_notify();
-            self.renderer.render(&glass, &p.quads, &p.texts);
+            self.renderer.render(&glass, &p.quads, &p.texts, (p.quads.len(), p.texts.len()));
         }
         out
     }

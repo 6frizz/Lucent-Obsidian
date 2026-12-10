@@ -304,6 +304,8 @@ pub struct Frame {
     /// Physical px.
     pub quads: Vec<Quad>,
     pub texts: Vec<TextDraw>,
+    /// The first quad and text of the menu / preview layer, drawn over everything before it.
+    pub over: (usize, usize),
     /// Something is still animating: draw again next refresh.
     pub moving: bool,
     /// Nothing moves, but draw again after this long (s): the preview card's hover delay, a widget's clock.
@@ -1169,6 +1171,14 @@ impl Dock {
         self.views[k].map(|(x, w, _)| (self.pill()[0] + x, w))
     }
 
+    /// Strip `k`'s fades at its left and right ends: up to `FADE` px, as much as is scrolled out of sight there.
+    fn fades(&self, k: usize) -> [f32; 2] {
+        const FADE: f32 = 28.0;
+        let before = self.scroll[k].clamp(0.0, FADE);
+        let after = (self.max_scroll(k) - self.scroll[k]).clamp(0.0, FADE);
+        if self.rtl() { [after, before] } else { [before, after] }
+    }
+
     fn paint_sbars(&self, p: &mut Painter) {
         for k in 0..2 {
             let Some((track, bx, bw)) = self.sbar_geom(k) else { continue };
@@ -1531,7 +1541,9 @@ impl Dock {
         match self.strip_window(0) {
             Some((x, w)) => {
                 let pill = self.pill();
-                p.clipped([x, pill[1] - 200.0, w, pill[3] + 400.0], |p| self.paint_apps(p, m, &slots, hovered.as_ref()));
+                let (r, from) = ([x, pill[1] - 200.0, w, pill[3] + 400.0], (p.quads.len(), p.texts.len()));
+                p.clipped(r, |p| self.paint_apps(p, m, &slots, hovered.as_ref()));
+                p.fade_ends(m, from, r, self.fades(0));
             }
             None => self.paint_apps(&mut p, m, &slots, hovered.as_ref()),
         }
@@ -1568,7 +1580,7 @@ impl Dock {
         }
         let parts = CxParts { settings: &self.settings, theme: &self.theme, size: &self.size, lang: self.lang, now: chrono::Local::now(), card_radius, icons: &self.icons, pictures: &self.pictures };
         // A scrolling widget strip: tiles cut to its visible part (flyouts are not).
-        self.widgets.tile_clip = self.strip_window(1).map(|(x, w)| [x, pill[1] - 200.0, w, pill[3] + 400.0]);
+        self.widgets.tile_clip = self.strip_window(1).map(|(x, w)| ([x, pill[1] - 200.0, w, pill[3] + 400.0], self.fades(1)));
         let mut wf = widgets::Frame { painter: &mut p, acts: Vec::new(), moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
         let (acts, wmoving, wwake) = (wf.acts, wf.moving, wf.wake);
@@ -1588,6 +1600,8 @@ impl Dock {
         self.widgets.end_frame();
         self.paint_sbars(&mut p);
         self.paint_icon_volume(&mut p, m, &slots);
+        // From here on, a layer of its own: these cards hide the texts of an open flyout under them.
+        let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
         self.paint_label(&mut p, m, &slots);
         self.paint_preview(&mut p, m);
         self.paint_menu(&mut p, m);
@@ -1595,8 +1609,13 @@ impl Dock {
         self.fold = self.make_fold(&tiles);
         if let Some(f) = &self.fold {
             let vwin = p.window;
-            f.apply(&mut p.quads, &mut p.texts, s, vwin, [0.0, 0.0, self.screen.0 * s, self.screen.1 * s]);
+            let screen = [0.0, 0.0, self.screen.0 * s, self.screen.1 * s];
+            f.apply(&mut quads, &mut texts, s, vwin, screen);
+            f.apply(&mut p.quads, &mut p.texts, s, vwin, screen);
         }
+        let over = (quads.len(), texts.len());
+        quads.append(&mut p.quads);
+        texts.append(&mut p.texts);
         let focus = self.widgets.wants_focus();
         let mut load_icons = Vec::new();
         for k in std::mem::take(&mut self.widgets.want_icons) {
@@ -1614,7 +1633,6 @@ impl Dock {
         // Â« Ambiance Musique Â» on a solid / matte theme (no liquid glass to tint): the floating player's backdrop under everything,
         // the whole cover stretched over the capsule and blurred, nothing over it.
         let fade = self.opacity();
-        let (mut quads, mut texts) = (p.quads, p.texts);
         if fade < 1.0 {
             for q in &mut quads {
                 q.shape[3] *= fade;
@@ -1624,7 +1642,7 @@ impl Dock {
             }
         }
         let wake = [wake, wave_wake].into_iter().flatten().reduce(f32::min);
-        Frame { pill: self.screen_pill(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
+        Frame { pill: self.screen_pill(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
     fn pressed(&self, key: &Key) -> bool {
@@ -1907,7 +1925,8 @@ impl Dock {
         p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12)]).radius(menu::RADIUS).soft(12.0));
         // shortcut: menus are a near-opaque panel, not refracted glass (the capture only covers the capsule); Step 2b
         // can widen the capture while a menu is open and run the composite over its rect.
-        let fill = [t.menu[0], t.menu[1], t.menu[2], t.menu[3].max(0.94)];
+        // Over an open flyout: opaque, or its white texts show through faintly.
+        let fill = [t.menu[0], t.menu[1], t.menu[2], if self.widgets.flyout.is_some() { 1.0 } else { t.menu[3].max(0.94) }];
         p.quad(Quad::new(x, y, w, h, fill).radius(menu::RADIUS).border(1.0, t.border));
         if t.sheen[0] > 0.0 {
             p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(menu::RADIUS).ramp(0.0, [0.0, t.sheen[2], 1.0], [[1.0, 1.0, 1.0, t.sheen[0]], [1.0, 1.0, 1.0, t.sheen[1]], [1.0, 1.0, 1.0, 0.0]]));
@@ -2482,12 +2501,11 @@ impl Dock {
             (Some(app), _) => {
                 let in_start = app.launch_path.as_ref().map(|p| self.start_pins.iter().any(|s| s == p));
                 let mut e = menu::app_entries_with(self.lang, app.windows.len(), app.launch_path.is_some(), app.pinned_path.is_some(), in_start);
-                let fr = self.lang == lucent_core::i18n::Lang::Fr;
                 let at = e.iter().position(|x| x.action == menu::Action::Uninstall).unwrap_or(e.len());
                 let custom = self.settings.app_icons.contains_key(&app.id);
-                let mut icons = vec![menu::Entry { action: menu::Action::AppIcon, label: if fr { "Changer l'icÃ´neâ€¦" } else { "Change iconâ€¦" }, icon: '\u{EB9F}', enabled: true, separator_before: true }];
+                let mut icons = vec![menu::Entry { action: menu::Action::AppIcon, label: lucent_core::i18n::bi(self.lang, "Changer l'icône…", "Change icon…"), icon: '\u{EB9F}', enabled: true, separator_before: true }];
                 if custom {
-                    icons.push(menu::Entry { action: menu::Action::AppIconReset, label: if fr { "IcÃ´ne d'origine" } else { "Original icon" }, icon: '\u{E7A7}', enabled: true, separator_before: false });
+                    icons.push(menu::Entry { action: menu::Action::AppIconReset, label: lucent_core::i18n::bi(self.lang, "Icône d'origine", "Original icon"), icon: '\u{E7A7}', enabled: true, separator_before: false });
                 }
                 e.splice(at..at, icons);
                 (Target::App(app.id.clone()), e)

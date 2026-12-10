@@ -456,14 +456,14 @@ fn battery_flyout(ui: &mut Ui, r: [f32; 4]) -> f32 {
     ui.label_ltr(&value, 20.0, 700, ui.at(r, 28.0, r[2] - 28.0), r[2] - 28.0, y, Align::Start, text_c);
     y += 30.0;
     let on = lucent_core::win32::power::battery_saver();
-    ui.label("Économiseur de batterie", cx.size.font, 600, ui.at(r, 0.0, r[2] - 44.0), r[2] - 44.0, y, Align::Start, text_c);
+    ui.label(lucent_core::i18n::ui(cx.lang, "battery.saver"), cx.size.font, 600, ui.at(r, 0.0, r[2] - 44.0), r[2] - 44.0, y, Align::Start, text_c);
     if ui.toggle(ui.at(r, r[2] - 34.0, 34.0), y, on) {
         ui.act(Act::BatterySaver(!on));
     }
     y += 18.0;
-    ui.label("S'applique quand le PC est sur batterie", cx.size.small, 400, r[0], r[2], y, Align::Start, muted);
+    ui.label(lucent_core::i18n::ui(cx.lang, "battery.saverHint"), cx.size.small, 400, r[0], r[2], y, Align::Start, muted);
     y += 22.0;
-    let (_, open) = ui.pill_button(ui.at(r, 0.0, 0.0), y, "Paramètres d'énergie", cx.size.small, cx.rtl);
+    let (_, open) = ui.pill_button(ui.at(r, 0.0, 0.0), y, lucent_core::i18n::ui(cx.lang, "battery.settings"), cx.size.small, cx.rtl);
     if open {
         ui.act(Act::Open("ms-settings:batterysaver".into()));
     }
@@ -677,7 +677,6 @@ impl DockWidget for Toggles {
         let show_label = span == Span::Three;
         let net = last.map_or("wifi", |s| text(s, "networkType"));
         let dnd = self.dnd.unwrap_or(cx.settings.do_not_disturb);
-        let fr = cx.lang == lucent_core::i18n::Lang::Fr;
         let chosen: Vec<&str> = cx.settings.quick_toggles.iter().map(String::as_str).filter(|id| QUICK_TOGGLES.contains(id)).collect();
         let chosen = if chosen.is_empty() { vec!["wifi", "bluetooth", "hotspot", "focus"] } else { chosen };
         let pills: Vec<(char, &str, Option<bool>, &str)> = chosen
@@ -687,9 +686,9 @@ impl DockWidget for Toggles {
                 "bluetooth" => (glyph::BLUETOOTH, cx.t("toggle.bluetooth"), self.state(cx, 1), "bluetooth"),
                 "hotspot" => (glyph::HOTSPOT, cx.t("toggle.hotspot"), self.state(cx, 2), "hotspot"),
                 "focus" => (glyph::MOON, cx.t("toggle.focus"), Some(dnd), "focus"),
-                "mic" => (glyph::MIC, if fr { "Micro" } else { "Mic" }, self.extra(cx, 0), "mic"),
-                "saver" => (glyph::BATTERY, if fr { "Économie" } else { "Saver" }, self.extra(cx, 1), "saver"),
-                _ => (glyph::SUN, if fr { "Sombre" } else { "Dark" }, self.extra(cx, 2), "dark"),
+                "mic" => (glyph::MIC, lucent_core::i18n::bi(cx.lang, "Micro", "Mic"), self.extra(cx, 0), "mic"),
+                "saver" => (glyph::BATTERY, lucent_core::i18n::bi(cx.lang, "Économie", "Saver"), self.extra(cx, 1), "saver"),
+                _ => (glyph::SUN, lucent_core::i18n::bi(cx.lang, "Sombre", "Dark"), self.extra(cx, 2), "dark"),
             })
             .collect();
         let n = pills.len() as f32;

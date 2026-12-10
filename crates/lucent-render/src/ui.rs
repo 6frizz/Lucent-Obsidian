@@ -311,14 +311,15 @@ impl UiPipeline {
         self.count = quads.len() as u32;
     }
 
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.count == 0 {
+    /// The quads `range` of the last `prepare`.
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>) {
+        if range.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..(self.count as u64 * std::mem::size_of::<Quad>() as u64)));
-        pass.draw(0..4, 0..self.count);
+        pass.draw(0..4, range);
     }
 }
 

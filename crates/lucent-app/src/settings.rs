@@ -157,8 +157,8 @@ impl Tab {
 pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
     let key = match tab {
         Tab::About => return native(lang, Text::About),
-        Tab::Music => return if lang == Lang::Fr { "Musique" } else { "Music" },
-        Tab::Gaming => return if lang == Lang::Fr { "Mode gaming" } else { "Gaming" },
+        Tab::Music => return lucent_core::i18n::bi(lang, "Musique", "Music"),
+        Tab::Gaming => return lucent_core::i18n::bi(lang, "Mode gaming", "Gaming"),
         Tab::General => "settings.tab.general",
         Tab::Appearance => "settings.tab.appearance",
         Tab::Widgets => "settings.tab.widgets",
@@ -698,7 +698,7 @@ fn build() -> Table {
     )
     .show = |s| s.auto_hide_dock || s.desktop_only;
     b.row(K("settings.desktopOnly"), Some("settings.desktopOnlyHint"), toggle!(desktop_only));
-    b.row(Label::Raw("Revenir dès que le curseur touche le bord"), None, toggle!(fullscreen_dwell_reveal)).show = |s| s.hide_on_fullscreen;
+    b.row(K("settings.dwellReveal"), None, toggle!(fullscreen_dwell_reveal)).show = |s| s.hide_on_fullscreen;
     b.row(
         K("settings.windowOverlap"),
         Some("settings.windowOverlapHint"),
@@ -849,20 +849,20 @@ fn build() -> Table {
     // ------------------------------------------------ Widgets
     // ------------------------------------------------ Music
     b.tab = Tab::Music;
-    b.sec(Raw("Musique"), None);
-    b.row(Raw("Bulle qui bat avec la musique"), None, toggle!(sound_wave));
-    b.row(Raw("Intensité de la bulle"), None, Ctl::Slider { get: |s| s.music_bulge, set: |s, v| s.music_bulge = v, min: 0.2, max: 2.0, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) });
+    b.sec(K("settings.music"), None);
+    b.row(K("settings.soundWave"), None, toggle!(sound_wave));
+    b.row(K("settings.musicBulge"), None, Ctl::Slider { get: |s| s.music_bulge, set: |s, v| s.music_bulge = v, min: 0.2, max: 2.0, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) });
     b.row(K("sysmenu.ambiance"), Some("settings.ambianceHintUi"), toggle!(music_ambiance));
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
-    b.row(Raw("Boutons média en couleur d'accent"), None, toggle!(accent_controls));
-    b.row(Raw("Pas du volume à la molette"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
+    b.row(K("settings.accentControls"), None, toggle!(accent_controls));
+    b.row(K("settings.volumeStep"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
 
     // ------------------------------------------------ Gaming
     b.tab = Tab::Gaming;
     b.sec(Raw(LAUNCHER), None);
     b.row(Label::None, None, Ctl::Custom(Custom::Launcher));
-    b.sec(Raw("Performances en jeu"), None);
-    b.row(Raw("Mode jeu"), None, toggle!(game_mode));
+    b.sec(K("settings.gamePerformance"), None);
+    b.row(K("settings.gameMode"), None, toggle!(game_mode));
     b.row(K("settings.ecoMode"), Some("settings.ecoModeHint"), toggle!(eco_mode));
 
     b.tab = Tab::Widgets;
@@ -915,10 +915,10 @@ fn build() -> Table {
     b.row(Clock(0), None, Ctl::Pair(Field { get: clock_label::<0>, set: set_clock_label::<0>, placeholder: "NYC" }, Field { get: clock_zone::<0>, set: set_clock_zone::<0>, placeholder: "America/New_York" }));
     b.row(Clock(1), None, Ctl::Pair(Field { get: clock_label::<1>, set: set_clock_label::<1>, placeholder: "LDN" }, Field { get: clock_zone::<1>, set: set_clock_zone::<1>, placeholder: "Europe/London" }));
     b.row(Clock(2), None, Ctl::Pair(Field { get: clock_label::<2>, set: set_clock_label::<2>, placeholder: "TYO" }, Field { get: clock_zone::<2>, set: set_clock_zone::<2>, placeholder: "Asia/Tokyo" }));
-    b.sec(Raw("Interrupteurs rapides"), None);
+    b.sec(K("settings.quickToggles"), None);
     macro_rules! qt {
-        ($id:literal, $label:literal) => {
-            b.row(Raw($label), None, Ctl::Toggle(|s| s.quick_toggles.iter().any(|x| x == $id), |s, v| {
+        ($id:literal, $label:expr) => {
+            b.row($label, None, Ctl::Toggle(|s| s.quick_toggles.iter().any(|x| x == $id), |s, v| {
                 s.quick_toggles.retain(|x| x != $id);
                 if v {
                     // Kept in the catalogue's order.
@@ -929,13 +929,13 @@ fn build() -> Table {
             }))
         };
     }
-    qt!("wifi", "Wi-Fi");
-    qt!("bluetooth", "Bluetooth");
-    qt!("hotspot", "Point d'accès mobile");
-    qt!("focus", "Concentration (Lucent)");
-    qt!("mic", "Micro");
-    qt!("saver", "Économiseur d'énergie");
-    qt!("dark", "Mode sombre de Windows");
+    qt!("wifi", Raw("Wi-Fi"));
+    qt!("bluetooth", Raw("Bluetooth"));
+    qt!("hotspot", K("settings.toggleHotspot"));
+    qt!("focus", K("settings.toggleFocus"));
+    qt!("mic", K("settings.toggleMic"));
+    qt!("saver", K("settings.toggleSaver"));
+    qt!("dark", K("settings.toggleDark"));
     b.sec(K("settings.pomodoro"), None);
     b.row(K("settings.pomodoroMinutes"), None, Ctl::Pair(number!("25", 1, 180, u32, pomodoro_focus_minutes), number!("5", 1, 60, u32, pomodoro_break_minutes)));
 
@@ -1897,7 +1897,7 @@ impl State {
         ui.quad(Quad::new(ui.at(r, SIDE, r[2] - SIDE), r[1] + 60.0, r[2] - SIDE, 1.0, t.track));
         let mut area = [pane[0], r[1] + 72.0, pw, r[3] - 72.0 - 8.0];
         if self.tab == Tab::Gaming {
-            let tabs = [(LAUNCHER.to_string(), None, self.launcher), ((if lang == Lang::Fr { "Performances" } else { "Performance" }).to_string(), None, !self.launcher)];
+            let tabs = [(LAUNCHER.to_string(), None, self.launcher), (lucent_core::i18n::bi(lang, "Performances", "Performance").to_string(), None, !self.launcher)];
             let bar = [area[0], area[1], pw, PILL_H];
             self.hot.push(bar);
             if let Some(k) = pills(ui, bar, &tabs, false) {
@@ -2217,9 +2217,8 @@ impl State {
     /// Gaming › Launcher: an app to add (by name, or its .exe / shortcut), then every game found and app added, one
     /// click to start.
     fn launcher_block(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
-        let fr = c.lang == Lang::Fr;
         let t = ui.t().clone();
-        let browse = if fr { "Choisir un .exe ou un raccourci…" } else { "Choose an .exe or a shortcut…" };
+        let browse = lucent_core::i18n::bi(c.lang, "Choisir un .exe ou un raccourci…", "Choose an .exe or a shortcut…");
         let bw = pill_w(ui, browse, false);
         if pills(ui, [ui.at(r, r[2] - bw, bw), r[1] + (FIELD_H - PILL_H) / 2.0, bw + 1.0, PILL_H], &[(browse.into(), None, true)], false).is_some() {
             p.acts.push(Act::GamePick(self.hwnd, browse.trim_end_matches('…').into()));
@@ -2227,7 +2226,7 @@ impl State {
         let fw = r[2] - bw - 12.0;
         let f = [ui.at(r, 0.0, fw), r[1], fw, FIELD_H];
         let focused = self.focus == Some(Focus::Launcher);
-        ui.text_field(f, &self.app, if fr { "Ajouter une app installée" } else { "Add an installed app" }, focused.then_some(&mut self.caret), 12.5);
+        ui.text_field(f, &self.app, lucent_core::i18n::bi(c.lang, "Ajouter une app installée", "Add an installed app"), focused.then_some(&mut self.caret), 12.5);
         if ui.clicked(f) {
             self.focus_on(Focus::Launcher, String::new(), s, p);
         }
@@ -2260,11 +2259,10 @@ impl State {
         let data = c.data.get("games");
         let games = data.as_array().map_or(&[][..], Vec::as_slice);
         if games.is_empty() {
-            let line = match (data.is_null(), fr) {
-                (true, true) => "Recherche des jeux…",
-                (true, false) => "Looking for games…",
-                (false, true) => "Aucun jeu trouvé. Ajoute une app ci-dessus.",
-                (false, false) => "No games found. Add an app above.",
+            let line = if data.is_null() {
+                lucent_core::i18n::bi(c.lang, "Recherche des jeux…", "Looking for games…")
+            } else {
+                lucent_core::i18n::bi(c.lang, "Aucun jeu trouvé. Ajoute une app ci-dessus.", "No games found. Add an app above.")
             };
             ui.label(line, 12.0, 400, r[0], r[2], y + 24.0, Align::Center, t.muted);
         }
@@ -2289,11 +2287,10 @@ impl State {
         }
         if let Some(n) = c.data.get("games:hidden").as_u64().filter(|n| *n > 0) {
             let y = y + (games.len().div_ceil(GAME_COLS) as f32 * GAME_H).max(48.0) + 10.0;
-            let label = match (fr, n) {
-                (true, 1) => "Réafficher le jeu enlevé".to_string(),
-                (true, _) => format!("Réafficher les {n} jeux enlevés"),
-                (false, 1) => "Show the removed game again".to_string(),
-                (false, _) => format!("Show the {n} removed games again"),
+            let label = if n == 1 {
+                lucent_core::i18n::bi(c.lang, "Réafficher le jeu enlevé", "Show the removed game again").to_string()
+            } else {
+                lucent_core::i18n::bi(c.lang, "Réafficher les {n} jeux enlevés", "Show the {n} removed games again").replace("{n}", &n.to_string())
             };
             if pills(ui, [r[0], y, r[2], PILL_H], &[(label, None, false)], false).is_some() {
                 p.acts.push(Act::GameRestore);
@@ -2567,6 +2564,13 @@ mod tests {
                 Ctl::Info(_, Some((Label::Key(k), _))) => assert!(has(k), "{k}"),
                 Ctl::Secret(name) => assert!(lucent_core::storage::secrets::KNOWN_SECRETS.contains(&name), "{name}"),
                 _ => {}
+            }
+        }
+        // Raw text is the same in every language: names only (French settings showed up in all of them).
+        let names: Vec<&str> = AI_ACCOUNTS.iter().map(|a| a.0).chain(OTHER_ACCOUNTS.iter().map(|a| a.0)).chain([LAUNCHER, "Lucent Obsidian", "Wi-Fi", "Bluetooth"]).collect();
+        for l in tb.secs.iter().map(|s| s.title).chain(tb.rows.iter().map(|r| r.label)) {
+            if let Label::Raw(text) = l {
+                assert!(names.contains(&text), "« {text} » is not translated");
             }
         }
         for k in ["common.test", "common.save", "settings.secret.stored", "settings.secret.paste", "settings.title", "settings.search", "settings.noMatch", "modules.filter", "recipes.apply", "recipes.confirmTitle", "recipes.confirmHint", "sysmenu.cancel", "prayer.pasteLink", "prayer.searchMosque", "prayer.searchCity", "weather.searchCity"] {

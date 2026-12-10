@@ -245,7 +245,7 @@ impl Search {
             }
             Item::Answer(Answer::Value { title, sub, .. }) => (title.clone(), sub.clone(), Some('\u{E8EF}')),
             Item::Answer(Answer::Tweak { title, sub, .. }) => (title.clone(), sub.clone(), Some('\u{E790}')),
-            Item::Answer(Answer::Page { title, .. }) => (title.clone(), if cx.lang == lucent_core::i18n::Lang::Fr { "Paramètres Windows".into() } else { "Windows settings".into() }, Some('\u{E713}')),
+            Item::Answer(Answer::Page { title, .. }) => (title.clone(), lucent_core::i18n::bi(cx.lang, "Paramètres Windows", "Windows settings").into(), Some('\u{E713}')),
             Item::File { name, path, is_dir } => {
                 let folder = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 if *is_dir {
@@ -257,9 +257,8 @@ impl Search {
                 }
             }
             Item::Widget(id) => {
-                let fr = cx.lang == lucent_core::i18n::Lang::Fr;
                 let name = crate::picker::widget_name(cx.lang, id);
-                (if fr { format!("Ajouter « {name} » au dock") } else { format!("Add {name} to the dock") }, "Widget".into(), Some(glyph::ADD))
+                (lucent_core::i18n::bi(cx.lang, "Ajouter « {name} » au dock", "Add {name} to the dock").replace("{name}", &name), "Widget".into(), Some(glyph::ADD))
             }
             Item::Url(u) => (cx.tf("search.openUrl", &[("url", u)]), String::new(), Some(glyph::GLOBE)),
             Item::Web(q) => (cx.tf("search.web", &[("q", q)]), String::new(), Some(glyph::SEARCH)),

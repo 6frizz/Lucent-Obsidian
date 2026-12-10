@@ -92,7 +92,7 @@ fn source(lang: Lang) -> (&'static str, &'static str) {
 type Dict = HashMap<&'static str, &'static str>;
 
 /// Strings only the native dock has (no WebView page shows them yet): `(key, English, French)`. A webview dictionary
-/// that has the key wins; other languages read the English one.
+/// that has the key wins; the other languages are in `i18n/native.txt`.
 pub const NATIVE: &[(&str, &str, &str)] = &[
     ("menu.pinStart", "Pin to Start menu", "Épingler au menu Démarrer"),
     ("menu.unpinStart", "Unpin from Start menu", "Détacher du menu Démarrer"),
@@ -125,6 +125,24 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("flyout.openSettings", "More settings", "Plus de paramètres"),
     ("settings.showLyrics", "Show lyrics", "Afficher les paroles"),
     ("settings.showLyricsHint", "The floating player shows the current line of the song. Sends the artist and title to lrclib.net.", "Le lecteur flottant affiche la ligne en cours de la chanson. Envoie l'artiste et le titre à lrclib.net."),
+    ("settings.dwellReveal", "Come back as soon as the cursor touches the edge", "Revenir dès que le curseur touche le bord"),
+    ("settings.music", "Music", "Musique"),
+    ("settings.soundWave", "Bubble that beats with the music", "Bulle qui bat avec la musique"),
+    ("settings.musicBulge", "Bubble strength", "Intensité de la bulle"),
+    ("settings.accentControls", "Media buttons in the accent color", "Boutons média en couleur d'accent"),
+    ("settings.volumeStep", "Volume step of the mouse wheel", "Pas du volume à la molette"),
+    ("settings.gamePerformance", "In-game performance", "Performances en jeu"),
+    ("settings.gameMode", "Game mode", "Mode jeu"),
+    ("settings.quickToggles", "Quick toggles", "Interrupteurs rapides"),
+    ("settings.toggleHotspot", "Mobile hotspot", "Point d'accès mobile"),
+    ("settings.toggleFocus", "Focus (Lucent)", "Concentration (Lucent)"),
+    ("settings.toggleMic", "Microphone", "Micro"),
+    ("settings.toggleSaver", "Energy saver", "Économiseur d'énergie"),
+    ("settings.toggleDark", "Windows dark mode", "Mode sombre de Windows"),
+    ("battery.saver", "Battery saver", "Économiseur de batterie"),
+    ("battery.saverHint", "Applies while the PC runs on battery", "S'applique quand le PC est sur batterie"),
+    ("battery.settings", "Power settings", "Paramètres d'énergie"),
+    ("picker.categoryOff", "The widgets of this category are turned off in Settings › Modules.", "Les widgets de cette catégorie sont désactivés dans Paramètres › Modules."),
     ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
 ];
 
@@ -138,12 +156,24 @@ fn dictionary(lang: Lang) -> &'static Dict {
             match lang {
                 Lang::Fr => d.entry(k).or_insert(fr),
                 Lang::En => d.entry(k).or_insert(en),
-                _ => continue,
+                _ => d.entry(k).or_insert_with(|| bi(lang, fr, en)),
             };
         }
         d
     })
 }
+
+/// A native string written in the code in French and English, in `lang`: `i18n/native.txt` has the other languages, one
+/// line per English text (English while a line is missing).
+pub fn bi(lang: Lang, fr: &'static str, en: &'static str) -> &'static str {
+    static TABLE: OnceLock<HashMap<&str, Vec<&str>>> = OnceLock::new();
+    const COLUMNS: [Lang; 12] = [Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Fa];
+    let Some(col) = COLUMNS.iter().position(|&l| l == lang) else { return if lang == Lang::Fr { fr } else { en } };
+    let table = TABLE.get_or_init(|| NATIVE_TABLE.lines().skip(1).map(|l| l.split('|')).filter_map(|mut f| Some((f.next()?, f.collect()))).collect());
+    table.get(en).and_then(|row| row.get(col)).copied().unwrap_or(en)
+}
+
+const NATIVE_TABLE: &str = include_str!("../../i18n/native.txt");
 
 /// The webview string `key` in `lang`; English when it is missing there, the key itself when nowhere.
 pub fn ui(lang: Lang, key: &'static str) -> &'static str {
@@ -167,6 +197,21 @@ pub fn ui_fill(lang: Lang, key: &'static str, args: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_strings_are_in_every_language() {
+        let braces = |s: &str| s.matches('{').count();
+        let mut seen = std::collections::HashSet::new();
+        for line in NATIVE_TABLE.lines() {
+            let row: Vec<&str> = line.split('|').collect();
+            assert!(row.len() == 13 && row.iter().all(|c| !c.trim().is_empty() && braces(c) == braces(row[0])), "{line}");
+            assert!(seen.insert(row[0]), "twice: {}", row[0]);
+        }
+        for (key, en, _) in NATIVE {
+            assert!(seen.contains(en), "{key} is not in native.txt");
+        }
+        assert_eq!((bi(Lang::De, "Musique", "Music"), bi(Lang::Nl, "Musique", "Music"), bi(Lang::Fr, "Musique", "Music")), ("Musik", "Muziek", "Musique"));
+    }
 
     #[test]
     fn runtime_lookup_reads_the_webview_dictionaries() {

@@ -404,8 +404,8 @@ pub struct Flyout {
 
 /// The widgets of one dock.
 pub struct Widgets {
-    /// Tiles are cut to this (screen CSS px) while the widget strip scrolls.
-    pub tile_clip: Option<[f32; 4]>,
+    /// Tiles are cut to this (screen CSS px) while the widget strip scrolls, faded over these widths at its two ends.
+    pub tile_clip: Option<([f32; 4], [f32; 2])>,
     pub items: Vec<Item>,
     inst: Vec<Box<dyn DockWidget>>,
     pub widths: Vec<f32>,
@@ -559,7 +559,8 @@ impl Widgets {
         out.acts.append(&mut self.pending);
         let mut toggles = Vec::new();
         let open = self.open_index();
-        let clip = self.tile_clip.map(|c| out.painter.push_clip(c));
+        let clip = self.tile_clip.map(|(c, _)| out.painter.push_clip(c));
+        let from = (out.painter.quads.len(), out.painter.texts.len());
         // Tiles of a resized bar: their line offsets grow with its font (flyouts keep theirs).
         set_line_scale((cx.size.font / 13.0).max(1.0));
         for &(i, r) in tiles {
@@ -582,6 +583,9 @@ impl Widgets {
         set_line_scale(1.0);
         if let Some(old) = clip {
             out.painter.pop_clip(old);
+        }
+        if let Some((r, ends)) = self.tile_clip {
+            out.painter.fade_ends(m, from, r, ends);
         }
         // A click released on another tile that opened nothing: the open flyout closes.
         if toggles.is_empty() {

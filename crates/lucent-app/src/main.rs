@@ -793,7 +793,7 @@ impl Bar {
             self.dirty = false;
             self.last_scene = scene;
             self.window.pre_present_notify();
-            if !self.renderer.render(&glass, &frame.quads, &frame.texts) && cfg!(debug_assertions) {
+            if !self.renderer.render(&glass, &frame.quads, &frame.texts, frame.over) && cfg!(debug_assertions) {
                 eprintln!("lucent-obsidian: {} frame not presented", self.label);
             }
         }
@@ -1665,7 +1665,7 @@ impl App {
                 return self.apply_layout(&items);
             }
             Command::PickAppIcon(id) => {
-                let title = if self.lang == i18n::Lang::Fr { "Changer l'icône" } else { "Change icon" };
+                let title = lucent_core::i18n::bi(self.lang, "Changer l'icône", "Change icon");
                 return self.runner.send(Act::AppIcon(self.bars[i].hwnd.0 as isize, id.clone(), title.into()));
             }
             Command::ResetAppIcon(id) => return self.runner.send(Act::AppIconReset(id.clone())),
@@ -2628,7 +2628,7 @@ impl App {
         let mut switched = false;
         match op {
             ProfileOp::New => {
-                let base = if self.lang == Lang::Fr { "Profil" } else { "Profile" };
+                let base = lucent_core::i18n::bi(self.lang, "Profil", "Profile");
                 let name = ps.free_name(base);
                 ps.upsert(profiles::snapshot(self.host.db(), &name));
                 ps.active = Some(name);
@@ -3059,7 +3059,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Straight to the cards: `toast` holds back behind a fullscreen app, and that is the game.
                 if let Some(anchor) = self.toast_anchor().filter(|_| !self.settings.do_not_disturb) {
                     let size = widgets::format::gb(self.lang, v.as_f64().unwrap_or(0.0) / (1u64 << 30) as f64);
-                    let (title, line) = if self.lang == Lang::Fr { ("Mode gaming optimisé", format!("Mémoire libérée : {size}")) } else { ("Gaming mode optimized", format!("Memory freed: {size}")) };
+                    let (title, line) = (lucent_core::i18n::bi(self.lang, "Mode gaming optimisé", "Gaming mode optimized"), lucent_core::i18n::bi(self.lang, "Mémoire libérée : {size}", "Memory freed: {size}").replace("{size}", &size));
                     let exclude = self.panels_excluded();
                     let t = toast::Toast::new("game-boost", "success", title, Some(line));
                     if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {

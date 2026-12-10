@@ -502,10 +502,12 @@ impl GlassRenderer {
         }
     }
 
-    /// Draw the glass, then `quads` and `texts` over it, and present. False when there is nothing to draw yet
+    /// Draw the glass, then `quads` and `texts` over it, and present. `over`: the first quad and the first text of the
+    /// top layer (a menu): texts are drawn after the quads of their layer, so one layer's card never covers its own
+    /// texts, and everything under the top one is covered by it. False when there is nothing to draw yet
     /// (no backdrop) or the surface is unavailable this time (minimised, occluded, lost: reconfigured for the
     /// next call).
-    pub fn render(&mut self, glass: &GlassDraw, quads: &[Quad], texts: &[TextDraw]) -> bool {
+    pub fn render(&mut self, glass: &GlassDraw, quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> bool {
         let (look, hover) = (&glass.look, &glass.hover);
         if self.source.is_none() {
             return false;
@@ -559,7 +561,7 @@ impl GlassRenderer {
         };
         self.queue.write_buffer(&self.comp_uniforms, 0, bytemuck::bytes_of(&u));
         self.ui.prepare(&self.device, &self.queue, [tw, th], quads);
-        self.text.prepare(&self.device, &self.queue, [self.config.width, self.config.height], texts);
+        self.text.prepare(&self.device, &self.queue, [self.config.width, self.config.height], texts, over.1);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
@@ -576,8 +578,11 @@ impl GlassRenderer {
             pass.set_bind_group(0, self.comp_group.as_ref(), &[]);
             pass.draw(0..3, 0..1);
             pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
-            self.ui.draw(&mut pass);
-            self.text.draw(&mut pass);
+            let (split, end) = (over.0 as u32, quads.len() as u32);
+            for (layer, range) in [0..split, split..end].into_iter().enumerate() {
+                self.ui.draw(&mut pass, range);
+                self.text.draw(&mut pass, layer);
+            }
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
