@@ -553,6 +553,18 @@ pub fn open_native_start() {
     send(&[(VK_LWIN as u16, 0, false, true), (VK_LWIN as u16, 0, true, true)]);
 }
 
+/// The Win+S chord as `send` keys (vk, scan, up, extended): Win is an extended key, S is not.
+fn search_chord() -> [(u16, u16, bool, bool); 4] {
+    const VK_S: u16 = 0x53;
+    [(VK_LWIN as u16, 0, false, true), (VK_S, 0, false, false), (VK_S, 0, true, false), (VK_LWIN as u16, 0, true, true)]
+}
+
+/// Toggle Windows' own search: an injected Win+S (the hook lets injected keys through, so it neither swallows
+/// the chord nor turns it into a Lucent Start toggle). Win+S again closes it, as the real shortcut does.
+pub fn open_native_search() {
+    send(&search_chord());
+}
+
 fn foreground_accepts_input() -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -770,6 +782,12 @@ mod tests {
         // Keys typed without Win, a key released while Win is held, a stray Win release.
         assert_eq!(run(&[(A, true), (A, false), (VK_LWIN, false)]), [Pass; 3]);
         assert_eq!(run(&[(A, true), (VK_LWIN, true), (A, false), (VK_LWIN, false)]), [Pass, Swallow, Pass, Toggle]);
+    }
+
+    #[test]
+    fn the_search_chord_is_win_s() {
+        // Win down (extended), S down, S up, Win up (extended): a chord, never a lone Win tap.
+        assert_eq!(search_chord(), [(VK_LWIN as u16, 0, false, true), (S as u16, 0, false, false), (S as u16, 0, true, false), (VK_LWIN as u16, 0, true, true)]);
     }
 
     #[test]

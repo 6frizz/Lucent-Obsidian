@@ -302,7 +302,16 @@ impl DockWidget for Search {
         let cx = ui.cx;
         let (muted, faint, text_c, accent) = (cx.theme.muted, cx.theme.faint, cx.theme.text, cx.theme.accent);
         if ui.card(r, true) {
-            ui.toggle_flyout = true;
+            if cx.settings.windows_search {
+                // Windows' own search instead of Lucent's launcher; a Lucent flyout left open closes.
+                // (The flyout itself stays for the Win key / Alt+Space and the setting turned off.)
+                if ui.open {
+                    ui.toggle_flyout = true;
+                }
+                ui.act(Act::WindowsSearch);
+            } else {
+                ui.toggle_flyout = true;
+            }
         }
         let cy = r[1] + r[3] / 2.0;
         self.compact = span == Span::One;

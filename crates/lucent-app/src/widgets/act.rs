@@ -13,7 +13,7 @@ use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
 use lucent_core::win32::power::{self, PowerAction};
-use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, recent, telemetry, tray_icons, usb, wifi, working_set};
+use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, recent, telemetry, tray_icons, usb, wifi, win_key, working_set};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -75,6 +75,8 @@ pub enum Act {
     /// Windows' battery saver on / off.
     BatterySaver(bool),
     Search(String),
+    /// Windows' own search (Win+S), from the search tile when `windowsSearch` is on.
+    WindowsSearch,
     /// Search answers: copy a value, change a dock setting, fetch the day's currency rates (answered as `rates`).
     CopyText(String),
     Tweak(super::answer::Tweak),
@@ -769,6 +771,8 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             };
             emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
         }
+        // SendInput is fast and `run` is already off the UI thread (like Volume above).
+        Act::WindowsSearch => win_key::open_native_search(),
         Act::LoadTodos(list) => todos(host, &list, Ok(())),
         Act::TodoAdd(list, text) => {
             let text = text.trim().to_string();

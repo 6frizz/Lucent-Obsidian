@@ -798,6 +798,7 @@ fn build() -> Table {
     );
     b.row(K("settings.altTab"), Some("settings.altTabHint"), toggle!(alt_tab));
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
+    b.row(K("settings.windowsSearch"), Some("settings.windowsSearchHint"), toggle!(windows_search));
 
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;

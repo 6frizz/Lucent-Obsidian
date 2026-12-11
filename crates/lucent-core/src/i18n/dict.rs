@@ -167,6 +167,12 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
         "Apps Windows keeps on its taskbar show on the bar; the rest stay behind the ^ chevron. Off: everything behind the chevron.",
         "Les applications que Windows garde sur sa barre des tâches s'affichent sur la barre ; les autres restent derrière le chevron ^. Désactivé : tout derrière le chevron.",
     ),
+    ("settings.windowsSearch", "Search bar opens Windows Search", "La barre de recherche ouvre la recherche Windows"),
+    (
+        "settings.windowsSearchHint",
+        "Clicking the search tile opens Windows' own search instead of Lucent's launcher. Off: Lucent's search.",
+        "Cliquer sur la tuile de recherche ouvre la recherche de Windows au lieu du lanceur Lucent. Désactivé : la recherche Lucent.",
+    ),
 ];
 
 /// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).

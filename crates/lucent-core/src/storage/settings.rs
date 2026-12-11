@@ -287,6 +287,9 @@ pub struct Settings {
     pub alt_tab: bool,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
+    /// Clicking the search tile opens Windows' own search (Win+S) instead of Lucent's launcher.
+    /// On by default; off brings Lucent's search flyout back.
+    pub windows_search: bool,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
     /// work area so maximized windows stop above it (only while the dock does not auto-hide).
     pub window_overlap: String,
@@ -391,6 +394,7 @@ impl Default for Settings {
             alt_tab: true,
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
+            windows_search: true,
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
             full_width: false,
