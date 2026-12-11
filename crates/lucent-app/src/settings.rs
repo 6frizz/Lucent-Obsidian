@@ -292,6 +292,7 @@ enum Custom {
     Launcher,
     /// « All bars · Screen 1 · Screen 2 »: which bar Appearance edits.
     Screens,
+    CustomCss,
 }
 
 #[derive(Clone, Copy)]
@@ -1060,6 +1061,8 @@ fn build() -> Table {
     b.tab = Tab::Advanced;
     b.sec(K("settings.setupGuide"), Some("settings.setupGuideHint"));
     b.row(Label::None, None, Ctl::Actions(&[(K("settings.replaySetup"), Cmd::Wizard)]));
+    b.sec(K("settings.customCss"), Some("settings.customCssNativeHint"));
+    b.row(Label::None, None, Ctl::Custom(Custom::CustomCss));
     b.sec(K("settings.testing"), None);
     b.row(K("settings.simulation"), Some("settings.simulationHint"), toggle!(simulation));
     b.row(K("settings.dnd"), Some("settings.dndHint"), toggle!(do_not_disturb));
@@ -1377,7 +1380,10 @@ impl SettingsPanel {
             self.st.key(k, &mut s, &mut p, lang);
         }
         // The canvas stays dark whatever the dock theme is (SettingsModal's obsidian tokens), with the user's accent.
-        let dark = theme::theme("obsidian", &s.accent);
+        let mut dark = theme::theme("obsidian", &s.accent);
+        if let Some(accent) = crate::ui::css::Overrides::parse(&s.custom_css).accent {
+            dark.accent = accent;
+        }
         let look = Style { settings: style.settings, theme: &dark, size: style.size, lang };
         let st = &mut self.st;
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, data, &mut p, lang));
@@ -1863,6 +1869,7 @@ impl State {
                 46.0 + if notes > 0.0 { notes * 18.0 + 6.0 } else { 0.0 } + if text(v, "state") == "downloading" { 14.0 } else { 0.0 }
             }
             Custom::Diagnostics => crate::diag::summary(s, c.lang).len() as f32 * 22.0 + 10.0 + PILL_H,
+            Custom::CustomCss => 22.0 + PILL_H,
             Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
             Custom::Weather | Custom::Prayer => {
                 let mut h = 22.0 + FIELD_H;
@@ -2409,6 +2416,16 @@ impl State {
                         }
                         p.changed = true;
                     }
+                }
+            }
+            Custom::CustomCss => {
+                let active = !crate::ui::css::Overrides::parse(&s.custom_css).is_empty();
+                ui.label(tr(lang, if active { "settings.customCssActive" } else { "settings.customCssInactive" }), 12.0, 400, r[0], r[2], r[1] + 8.0, Align::Start, t.muted);
+                let items = [(tr(lang, "settings.customCssOpen").to_string(), None, true), (tr(lang, "settings.customCssClear").to_string(), None, false)];
+                match pills(ui, [r[0], r[1] + 22.0, r[2], PILL_H], &items, true) {
+                    Some(0) => p.acts.push(Act::CustomCssEdit),
+                    Some(_) if !s.custom_css.is_empty() => p.acts.push(Act::CustomCssClear),
+                    _ => {}
                 }
             }
             Custom::Update => self.update_block(ui, r, c, p),

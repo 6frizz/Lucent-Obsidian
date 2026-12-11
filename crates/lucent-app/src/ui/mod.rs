@@ -1,5 +1,6 @@
 //! Dock UI logic with no window or GPU in it: layout, magnification, drag, menu, theme tokens, icon decoding.
 
+pub mod css;
 pub mod drag;
 pub mod fold;
 pub mod icons;

@@ -23,6 +23,7 @@ use crate::widgets::ui::{KeyIn, inside};
 use crate::ui::magnify::{self, Magnifier, SlotMotion};
 use crate::ui::menu::{self, Action, Menu, Target};
 use crate::ui::preview::{self, Preview};
+use crate::ui::css::Overrides;
 use crate::ui::theme::{self, Body, Size, Theme, with_alpha};
 use crate::ui::drag;
 
@@ -325,6 +326,8 @@ pub struct Dock {
     pub lang: Lang,
     pub theme: Theme,
     pub size: Size,
+    /// The custom stylesheet's tokens, parsed once per settings change (never per frame).
+    pub css: Overrides,
     pub apps: Vec<AppEntry>,
     pub icons: Layers,
     pub pictures: crate::ui::icons::Pictures,
@@ -493,10 +496,18 @@ pub fn in_capsule(r: [f32; 4], radius: f32, p: (f32, f32)) -> bool {
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr <= 0.0
 }
 
+/// A bar's look from its settings: the theme and size preset, painted with the custom stylesheet's tokens.
+/// Every bar (and the settings accent) resolves through the same parse, so they cannot disagree.
+pub fn look(settings: &Settings) -> (Theme, Size, Overrides) {
+    let css = Overrides::parse(&settings.custom_css);
+    let (mut theme, mut size) = (theme::theme(&settings.theme, &settings.accent), theme::size(&settings.size));
+    css.apply(&mut theme, &mut size);
+    (theme, size, css)
+}
+
 impl Dock {
     pub fn new(settings: Settings, lang: Lang) -> Dock {
-        let theme = theme::theme(&settings.theme, &settings.accent);
-        let size = theme::size(&settings.size);
+        let (theme, size, css) = look(&settings);
         let side = settings.side();
         let mut dock = Dock {
             droplet: Droplet::new(size.height),
@@ -507,6 +518,7 @@ impl Dock {
             lang,
             theme,
             size,
+            css,
             apps: Vec::new(),
             icons: Layers::default(),
             pictures: Default::default(),
@@ -638,11 +650,16 @@ impl Dock {
     /// Settings saved from the Settings panel (or a recipe): theme, size and language take effect on the next frame;
     /// an open menu closes (its labels and size are stale).
     pub fn apply_settings(&mut self, settings: Settings, lang: Lang) {
-        self.theme = theme::theme(&settings.theme, &settings.accent);
-        if settings.size != self.settings.size {
-            self.size = theme::size(&settings.size);
-            self.droplet = Droplet::new(self.size.height);
+        let (theme, size, css) = look(&settings);
+        self.theme = theme;
+        if settings.size != self.settings.size || settings.custom_css != self.settings.custom_css {
+            let resized = size.height != self.size.height;
+            self.size = size;
+            if resized {
+                self.droplet = Droplet::new(self.size.height);
+            }
         }
+        self.css = css;
         if lang != self.lang {
             self.lang = lang;
             self.menu = None;
@@ -774,7 +791,7 @@ impl Dock {
 
     /// Capsule corner radius (the setting, clamped to a full pill); square corners once stretched edge to edge.
     pub fn radius(&self) -> f32 {
-        (self.settings.dock_radius as f32).clamp(0.0, self.size.height / 2.0) * (1.0 - self.full)
+        self.css.radius.unwrap_or(self.settings.dock_radius as f32).clamp(0.0, self.size.height / 2.0) * (1.0 - self.full)
     }
 
     /// How far an adaptive capsule floats above its window's edge now (0 once stretched).
@@ -2024,6 +2041,7 @@ impl Dock {
                 if size != self.settings.size {
                     self.settings.size = size;
                     self.size = theme::size(&self.settings.size);
+                    self.css.apply_size(&mut self.size);
                     self.droplet = Droplet::new(self.size.height);
                     self.settings.start_button_width = self.kept_start(tiles, b.start) as f64;
                 }

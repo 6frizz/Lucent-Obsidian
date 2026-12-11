@@ -111,7 +111,8 @@ impl Wizard {
             }
         }
         // The card is the picked Lucent colour with its ink; the glass themes keep the dark slab.
-        let picked = theme::theme(&s.theme, &s.accent);
+        let mut picked = theme::theme(&s.theme, &s.accent);
+        crate::ui::css::Overrides::parse(&s.custom_css).apply_theme(&mut picked);
         let card = if picked.icon_theme { picked } else { theme::theme("obsidian", &s.accent) };
         let look = Style { settings: style.settings, theme: &card, size: style.size, lang };
         let before = serde_json::to_value(&s).ok();
@@ -149,7 +150,8 @@ impl State {
 
         // Header: the Lucent tile in the picked colour, the name (drags the card), progress, close.
         let hy = r[1] + 30.0;
-        let tile = theme::theme(&s.theme, &s.accent);
+        let mut tile = theme::theme(&s.theme, &s.accent);
+        crate::ui::css::Overrides::parse(&s.custom_css).apply_theme(&mut tile);
         let tx = ui.at(inner, 0.0, 24.0);
         tile_swatch(ui, [tx, hy - 12.0, 24.0, 24.0], &tile, 7.0);
         let nw = ui.measure("Lucent Obsidian", 14.0, 700);

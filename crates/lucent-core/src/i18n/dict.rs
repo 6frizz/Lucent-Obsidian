@@ -154,6 +154,15 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
     ("settings.trayOnBar", "Tray icons on the bar", "Icônes de la zone de notification sur la barre"),
     (
+        "settings.customCssNativeHint",
+        "The native bar reads the --lb-* variables of your sheet (colours, sizes, radius); selectors do not run. Edit custom.css in your editor: every save applies at once.",
+        "La barre native lit les variables --lb-* de votre feuille (couleurs, tailles, rayon) ; les sélecteurs ne s'exécutent pas. Modifiez custom.css dans votre éditeur : chaque enregistrement s'applique aussitôt.",
+    ),
+    ("settings.customCssOpen", "Open custom.css", "Ouvrir custom.css"),
+    ("settings.customCssClear", "Clear", "Effacer"),
+    ("settings.customCssActive", "Your sheet is styling the bar.", "Votre feuille stylise la barre."),
+    ("settings.customCssInactive", "No custom CSS is styling the bar yet.", "Aucun CSS personnalisé ne stylise encore la barre."),
+    (
         "settings.trayOnBarHint",
         "Apps Windows keeps on its taskbar show on the bar; the rest stay behind the ^ chevron. Off: everything behind the chevron.",
         "Les applications que Windows garde sur sa barre des tâches s'affichent sur la barre ; les autres restent derrière le chevron ^. Désactivé : tout derrière le chevron.",

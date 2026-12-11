@@ -189,6 +189,9 @@ pub enum Act {
     UpdateNow,
     /// Settings › About: Windows' Save dialog over Settings (its HWND), then the sanitized diagnostics written there.
     DiagExport(isize, &'static str),
+    /// Settings › Advanced: open `custom.css` in the default editor and follow it live; and clear the sheet.
+    CustomCssEdit,
+    CustomCssClear,
 }
 
 fn value<T: Serialize>(v: &T) -> Value {
@@ -434,6 +437,78 @@ fn edit_settings(host: &HostRef, f: impl FnOnce(&mut lucent_core::storage::setti
     report("settings", s.save(host.db()));
     host.emit("settings", value(&s));
     host.set_settings(s);
+}
+
+/// The custom stylesheet's editing file, beside the settings it feeds. The settings stay the source of truth:
+/// the file is how a sheet is written (there is no multiline editor in the native Settings), and every save of it
+/// lands in `Settings.custom_css` at once.
+fn custom_css_path() -> std::path::PathBuf {
+    lucent_core::storage::db::data_dir().join("custom.css")
+}
+
+fn custom_css_apply(host: &HostRef, text: &str) {
+    let mut sheet = lucent_core::storage::settings::Settings { custom_css: text.to_string(), ..Default::default() };
+    sheet.cap_custom_css();
+    if host.settings().custom_css != sheet.custom_css {
+        let css = sheet.custom_css;
+        edit_settings(host, |s| s.custom_css = css);
+    }
+}
+
+/// One watcher for the file, however often the editor is opened: a save applies within half a second, and
+/// emptying or deleting the file clears the sheet.
+fn custom_css_watch(host: HostRef) {
+    static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WATCHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    slow("custom-css-watch", move || {
+        let path = custom_css_path();
+        let mut last = std::fs::read_to_string(&path).unwrap_or_default();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let now = std::fs::read_to_string(&path).unwrap_or_default();
+            if now != last {
+                last = now.clone();
+                custom_css_apply(&host, &now);
+            }
+        }
+    });
+}
+
+fn custom_css_edit(host: &HostRef) -> Result<(), String> {
+    let path = custom_css_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    match std::fs::read_to_string(&path) {
+        // Edits made while Lucent was closed win over the saved sheet; an empty file never wipes one.
+        Ok(text) if !text.trim().is_empty() => custom_css_apply(host, &text),
+        Ok(_) => {
+            let current = host.settings().custom_css;
+            let seed = if current.trim().is_empty() { crate::ui::css::starter() } else { current };
+            std::fs::write(&path, seed).map_err(|e| e.to_string())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let current = host.settings().custom_css;
+            let seed = if current.trim().is_empty() { crate::ui::css::starter() } else { current };
+            std::fs::write(&path, seed).map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    custom_css_watch(host.clone());
+    // The default editor for .css; Notepad when Windows has none (or only a browser that cannot save).
+    let file = path.to_string_lossy().into_owned();
+    apps_enum::shell_open(&file, None).or_else(|_| apps_enum::shell_open("notepad.exe", Some(&format!("\"{file}\""))))
+}
+
+fn custom_css_clear(host: &HostRef) -> Result<(), String> {
+    let path = custom_css_path();
+    if path.exists() {
+        std::fs::write(&path, "").map_err(|e| e.to_string())?;
+    }
+    edit_settings(host, |s| s.custom_css.clear());
+    Ok(())
 }
 
 fn refresh_all(host: &HostRef, rt: &tokio::runtime::Handle) {
@@ -893,6 +968,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             let host = host.clone();
             let lang = lucent_core::i18n::Lang::parse(lang);
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
+        }
+        Act::CustomCssEdit => {
+            let host = host.clone();
+            slow("custom-css", move || report("custom css", custom_css_edit(&host)));
+        }
+        Act::CustomCssClear => {
+            let host = host.clone();
+            slow("custom-css", move || report("custom css", custom_css_clear(&host)));
         }
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
         Act::Flag(name, on) => edit_settings(host, |s| match name {
