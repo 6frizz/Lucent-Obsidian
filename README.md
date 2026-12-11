@@ -29,7 +29,23 @@ Press the update button in Lucent's Settings, or run the installer above. Lucent
 
 If you installed Lucent with the `.msi` file, Windows asks for administrator rights to remove it.
 
-Not in Lucent Obsidian yet: tray icons kept on the bar, custom CSS, and recipe import and export. [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6) stays available if you need them.
+The tray apps Windows keeps on its taskbar sit on the bar itself (the overflow ones stay behind the ^ chevron; Settings › Widgets can put everything behind the chevron again), recipes import and export as `.lucent-recipe.json` files (Settings › Modules), and a custom stylesheet can restyle the bar (below).
+
+## Custom CSS
+
+Settings › Advanced › Custom CSS opens `custom.css` (in `%APPDATA%\lucent-obsidian`) in your editor; every save applies to the bar at once. The native bar has no DOM, so selectors do not run: what applies is the design tokens, the `--lb-*` variables, in a `:root` block or as bare declarations. Unknown variables and broken values are ignored, never an error.
+
+```css
+:root {
+  --lb-surface: rgba(16, 18, 24, 0.55);
+  --lb-border: rgba(255, 255, 255, 0.18);
+  --lb-accent: #0a84ff;
+  --lb-height: 52px;
+  --lb-radius: 24px;
+}
+```
+
+Colours take `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()` / `rgba()`, `hsl()` / `hsla()`, `oklch()` and `var(--mine)`; lengths are px. The variables: `--lb-surface`, `--lb-border` (alias `--g-hair`), `--lb-card`, `--lb-card-hover`, `--lb-text`, `--lb-muted`, `--lb-faint`, `--lb-track`, `--lb-menu`, `--lb-accent`, `--lb-shadow` (an alpha), `--lb-height`, `--lb-padding`, `--lb-gap`, `--lb-font`, `--lb-small`, `--lb-radius`.
 
 ## Good to know
 

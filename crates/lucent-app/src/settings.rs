@@ -1234,6 +1234,10 @@ struct State {
     app: String,
     app_asked: String,
     confirm: Option<usize>,
+    /// An imported recipe waiting for its confirm, the last import/export note, and the newest answer read.
+    pending_recipe: Option<crate::recipes::Imported>,
+    recipe_note: Option<String>,
+    recipe_seen: i64,
     tested: Option<(&'static str, String)>,
     secrets: Vec<String>,
     hwnd: isize,
@@ -1286,6 +1290,9 @@ impl SettingsPanel {
             app: String::new(),
             app_asked: String::new(),
             confirm: None,
+            pending_recipe: None,
+            recipe_note: None,
+            recipe_seen: 0,
             tested: None,
             secrets,
             hwnd,
@@ -1862,7 +1869,11 @@ impl State {
                 FIELD_H + 12.0 + if found > 0.0 { found * 36.0 + 8.0 } else { 0.0 } + (n.div_ceil(GAME_COLS) as f32 * GAME_H).max(48.0)
                     + if c.data.get("games:hidden").as_u64().unwrap_or(0) > 0 { PILL_H + 10.0 } else { 0.0 }
             }
-            Custom::Recipes => RECIPES.len() as f32 * 62.0 + if self.confirm.is_some() { 74.0 } else { 0.0 },
+            Custom::Recipes => {
+                RECIPES.len() as f32 * 62.0 + PILL_H + 12.0 + if self.recipe_note.is_some() { 22.0 } else { 0.0 }
+                    + if self.confirm.is_some() || self.pending_recipe.is_some() { 74.0 } else { 0.0 }
+                    + if self.pending_recipe.as_ref().is_some_and(|r| !r.description.is_empty()) { 18.0 } else { 0.0 }
+            }
             Custom::Update => {
                 let v = c.data.get("update");
                 let notes = update_notes(v).len() as f32;
@@ -2455,6 +2466,24 @@ impl State {
                 }
             }
             Custom::Recipes => {
+                // Answers from the file dialogs: an imported recipe waits for its confirm, errors and the
+                // exported path land as a note.
+                for topic in ["recipe:import", "recipe:export"] {
+                    let v = c.data.get(topic);
+                    let at = v.get("at").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                    if at > self.recipe_seen {
+                        self.recipe_seen = at;
+                        if let Some(code) = v.get("error").and_then(serde_json::Value::as_str) {
+                            self.recipe_note = Some(ui_dyn(lang, &format!("recipes.error.{code}")).unwrap_or(code).to_string());
+                        } else if let Some(recipe) = v.get("recipe").and_then(crate::recipes::Imported::from_value) {
+                            self.pending_recipe = Some(recipe);
+                            self.confirm = None;
+                            self.recipe_note = None;
+                        } else if let Some(path) = v.get("path").and_then(serde_json::Value::as_str) {
+                            self.recipe_note = Some(ui_fill(lang, "recipes.exported", &[("path", path)]));
+                        }
+                    }
+                }
                 let apply = tr(lang, "recipes.apply").to_string();
                 let aw = pill_w(ui, &apply, false);
                 for (n, rc) in RECIPES.iter().enumerate() {
@@ -2469,23 +2498,61 @@ impl State {
                     let b = [ui.at(box_, r[2] - 12.0 - aw, aw), y + 14.0, aw, PILL_H];
                     if pills(ui, b, &[(apply.clone(), None, self.confirm == Some(n))], false).is_some() {
                         self.confirm = Some(n);
+                        self.pending_recipe = None;
                     }
                 }
-                if let Some(n) = self.confirm {
-                    let rc = &RECIPES[n];
-                    let y = r[1] + RECIPES.len() as f32 * 62.0 + 4.0;
-                    let name = rc.name(lang);
+                let mut y = r[1] + RECIPES.len() as f32 * 62.0 + 4.0;
+                let actions = [(tr(lang, "recipes.import").to_string(), None, false), (tr(lang, "recipes.export").to_string(), None, false)];
+                match pills(ui, [r[0], y, r[2], PILL_H], &actions, true) {
+                    Some(0) => p.acts.push(Act::RecipeImport(self.hwnd, tr(lang, "recipes.import").to_string())),
+                    Some(_) => p.acts.push(Act::RecipeExport(self.hwnd, tr(lang, "recipes.export").to_string(), tr(lang, "recipes.myDock").to_string())),
+                    None => {}
+                }
+                y += PILL_H + 8.0;
+                if let Some(note) = &self.recipe_note {
+                    ui.label(note, 11.5, 400, r[0], r[2], y + 8.0, Align::Start, t.muted);
+                    y += 22.0;
+                }
+                // One confirm card for a starter and for an imported file alike.
+                let pending = self.pending_recipe.clone();
+                let confirm_name = match (self.confirm, &pending) {
+                    (Some(n), _) => Some(RECIPES[n].name(lang)),
+                    (None, Some(rc)) if !rc.name.is_empty() => Some(rc.name.clone()),
+                    (None, Some(_)) => Some(tr(lang, "recipes.untitled").to_string()),
+                    (None, None) => None,
+                };
+                if let Some(name) = confirm_name {
                     ui.label(&ui_fill(lang, "recipes.confirmTitle", &[("name", &name)]), 13.0, 600, r[0], r[2], y + 10.0, Align::Start, t.text);
-                    ui.label(tr(lang, "recipes.confirmHint"), 11.5, 400, r[0], r[2], y + 28.0, Align::Start, t.muted);
-                    let items = [(apply.clone(), None, true), (tr(lang, "sysmenu.cancel").to_string(), None, false)];
-                    match pills(ui, [r[0], y + 40.0, r[2], PILL_H], &items, false) {
-                        Some(0) => {
-                            rc.apply(s);
-                            p.changed = true;
-                            p.cmds.push(Do::Layout(rc.items()));
-                            self.confirm = None;
+                    let mut hy = y + 28.0;
+                    if let Some(rc) = &pending {
+                        if !rc.description.is_empty() {
+                            ui.label(&rc.description, 11.5, 400, r[0], r[2], hy, Align::Start, t.muted);
+                            hy += 18.0;
                         }
-                        Some(_) => self.confirm = None,
+                    }
+                    ui.label(tr(lang, "recipes.confirmHint"), 11.5, 400, r[0], r[2], hy, Align::Start, t.muted);
+                    let items = [(apply.clone(), None, true), (tr(lang, "sysmenu.cancel").to_string(), None, false)];
+                    match pills(ui, [r[0], hy + 12.0, r[2], PILL_H], &items, false) {
+                        Some(0) => {
+                            if let Some(n) = self.confirm {
+                                let rc = &RECIPES[n];
+                                rc.apply(s);
+                                p.changed = true;
+                                p.cmds.push(Do::Layout(rc.items()));
+                                self.confirm = None;
+                            } else if let Some(rc) = self.pending_recipe.take() {
+                                rc.apply(s);
+                                p.changed = true;
+                                if !rc.layout.is_empty() {
+                                    p.cmds.push(Do::Layout(rc.items()));
+                                }
+                                self.recipe_note = Some(ui_fill(lang, "recipes.applied", &[("name", &name)]));
+                            }
+                        }
+                        Some(_) => {
+                            self.confirm = None;
+                            self.pending_recipe = None;
+                        }
                         None => {}
                     }
                 }

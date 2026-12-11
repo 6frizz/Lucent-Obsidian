@@ -192,6 +192,12 @@ pub enum Act {
     /// Settings › Advanced: open `custom.css` in the default editor and follow it live; and clear the sheet.
     CustomCssEdit,
     CustomCssClear,
+    /// Settings › Modules: Windows' Open dialog for a recipe file, parsed and answered as `recipe:import`
+    /// (`{ at, recipe }` or `{ at, error }`); nothing applies until Settings confirms it.
+    RecipeImport(isize, String),
+    /// The current dock as a recipe file through Windows' Save dialog (owner, the recipe's name); answered as
+    /// `recipe:export` (`{ at, path }` or `{ at, error }`).
+    RecipeExport(isize, String, String),
 }
 
 fn value<T: Serialize>(v: &T) -> Value {
@@ -509,6 +515,47 @@ fn custom_css_clear(host: &HostRef) -> Result<(), String> {
     }
     edit_settings(host, |s| s.custom_css.clear());
     Ok(())
+}
+
+fn recipe_at() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn recipe_import(host: &HostRef, owner: isize, title: &str) {
+    let path = match crate::overlay::pick_recipe(owner, title) {
+        Ok(Some(p)) => p,
+        Ok(None) => return,
+        Err(e) => return report("recipe import", Err(e)),
+    };
+    let answer = match std::fs::metadata(&path) {
+        Ok(m) if m.len() > crate::recipes::MAX_BYTES as u64 => serde_json::json!({ "at": recipe_at(), "error": "size" }),
+        _ => match std::fs::read(&path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(raw) => match crate::recipes::parse(&raw) {
+                    Ok(recipe) => serde_json::json!({ "at": recipe_at(), "recipe": recipe.to_value() }),
+                    Err(code) => serde_json::json!({ "at": recipe_at(), "error": code }),
+                },
+                Err(_) => serde_json::json!({ "at": recipe_at(), "error": "json" }),
+            },
+            Err(e) => return report("recipe import", Err(e.to_string())),
+        },
+    };
+    host.emit("recipe:import", answer);
+}
+
+fn recipe_export(host: &HostRef, owner: isize, title: &str, name: &str) {
+    let settings = host.settings();
+    let layout = super::layout(host.db().kv_get("layout").as_deref(), &[]);
+    let raw = crate::recipes::export(name, &settings, &layout);
+    let path = match crate::overlay::pick_save(owner, title, "my-dock.lucent-recipe.json") {
+        Ok(Some(p)) => p,
+        Ok(None) => return,
+        Err(e) => return report("recipe export", Err(e)),
+    };
+    match std::fs::write(&path, raw) {
+        Ok(()) => host.emit("recipe:export", serde_json::json!({ "at": recipe_at(), "path": path.to_string_lossy() })),
+        Err(e) => report("recipe export", Err(e.to_string())),
+    }
 }
 
 fn refresh_all(host: &HostRef, rt: &tokio::runtime::Handle) {
@@ -976,6 +1023,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::CustomCssClear => {
             let host = host.clone();
             slow("custom-css", move || report("custom css", custom_css_clear(&host)));
+        }
+        Act::RecipeImport(owner, title) => {
+            let host = host.clone();
+            slow("recipe-import", move || recipe_import(&host, owner, &title));
+        }
+        Act::RecipeExport(owner, title, name) => {
+            let host = host.clone();
+            slow("recipe-export", move || recipe_export(&host, owner, &title, &name));
         }
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
         Act::Flag(name, on) => edit_settings(host, |s| match name {

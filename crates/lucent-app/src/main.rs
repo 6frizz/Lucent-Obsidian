@@ -36,6 +36,7 @@ const KV_ISLAND: &str = "island_widget";
 mod overlay;
 mod panel;
 mod picker;
+mod recipes;
 mod settings;
 mod wizard;
 mod shell;
