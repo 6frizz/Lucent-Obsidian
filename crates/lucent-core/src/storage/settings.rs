@@ -205,6 +205,9 @@ pub struct Settings {
     pub keep_other_screens: bool,
     /// Widgets on the bar cannot be dragged, resized, pulled off or removed.
     pub lock_widgets: bool,
+    /// Tray icons Windows keeps on its taskbar show inline on the bar; the overflow ones stay behind the
+    /// hidden-icons chevron. Off: every tray icon behind the chevron, as before. On by default.
+    pub tray_on_bar: bool,
     /// Family name of the interface font (`lucent_render::FONTS`).
     pub font: String,
     /// While a fullscreen app has the dock hidden, a cursor resting still at the docked edge (no
@@ -348,6 +351,7 @@ impl Default for Settings {
             desktop_only: false,
             keep_other_screens: false,
             lock_widgets: false,
+            tray_on_bar: true,
             font: "Inter".into(),
             fullscreen_dwell_reveal: false,
             auto_hide_dock: true,

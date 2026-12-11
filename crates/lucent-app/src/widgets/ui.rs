@@ -347,6 +347,13 @@ impl<'a> Ui<'a> {
         self.a11y.take()
     }
 
+    /// Name the next keyboard stop without drawing a label (an icon-only control: a tray icon, a chevron).
+    pub fn a11y_name(&self, name: &str) {
+        if !name.trim().is_empty() {
+            *self.a11y_name.borrow_mut() = name.trim().to_string();
+        }
+    }
+
     /// A text the reader announces; it also names the controls drawn after it.
     fn a11y_text(&self, text: &str, x: f32, w: f32, cy: f32, size: f32) {
         let t = text.trim_start_matches(lucent_render::DISPLAY).trim();

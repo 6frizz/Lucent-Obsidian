@@ -1,9 +1,10 @@
-//! Hidden icons (HiddenTrayButton.tsx) and USB Eject (UsbEjectWidget.tsx).
+//! Tray icons and USB Eject (UsbEjectWidget.tsx).
 //!
-//! Hidden icons: a chevron tile; its card is a grid of compact 28 px tiles of the notification-area apps (lucent-core
-//! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
-//! hover = the app's name. Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
-//! dock's icon layers like app icons.
+//! The tray apps Windows keeps on its taskbar sit inline on the bar (Settings › Widgets can turn that off); the
+//! overflow ones stay behind the ^ chevron, whose card is a grid of compact 28 px tiles (lucent-core `tray_icons`,
+//! never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu, hover = the
+//! app's name. Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the dock's icon
+//! layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
 use lucent_render::Quad;
@@ -28,18 +29,77 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
 const COLUMNS: usize = 5;
 const CELL: f32 = 28.0;
 const GAP: f32 = 10.0;
+/// Most tray icons kept inline on the bar; promoted ones past the cap join the overflow grid, so a tray full of
+/// promoted apps cannot stretch the capsule across the screen.
+const MAX_INLINE: usize = 8;
 
 /// The tile's width: the icon size + 10 px (`calc(var(--lb-icon) + 10px)`), the USB pill the same.
 fn chevron_width(size: &Size) -> f32 {
     size.icon + 10.0
 }
 
-#[derive(Default)]
+/// One inline tray cell (icon + its hit area), scaled with the tile height.
+fn cell(size: &Size) -> f32 {
+    ((size.height - 2.0 * size.padding) * 0.74).clamp(20.0, 34.0)
+}
+
+/// Which icons sit inline and which go to the overflow grid, as indices into a list of `isHiddenOverflow` flags:
+/// promoted icons inline (at most `cap`), everything else in the grid, order kept. Off = all in the grid.
+fn partition(hidden: &[bool], on_bar: bool, cap: usize) -> (Vec<usize>, Vec<usize>) {
+    let (mut inline, mut overflow) = (Vec::new(), Vec::new());
+    for (i, &h) in hidden.iter().enumerate() {
+        if on_bar && !h && inline.len() < cap {
+            inline.push(i);
+        } else {
+            overflow.push(i);
+        }
+    }
+    (inline, overflow)
+}
+
 struct Tray {
     /// The icon whose menu is open (its id).
     menu: Option<String>,
-    /// Apps just quit: hidden from the grid until the list drops them (5 s at most), so the next one can be quit at once.
+    /// The menu was just asked for from an inline icon: the flyout opening for it must not clear it.
+    menu_fresh: bool,
+    /// Apps just quit: hidden until the list drops them (5 s at most), so the next one can be quit at once.
     quitting: Vec<(String, std::time::Instant)>,
+    /// `Settings.tray_on_bar` as last painted (`needs` has no settings to read).
+    on_bar: bool,
+}
+
+impl Default for Tray {
+    fn default() -> Self {
+        Tray { menu: None, menu_fresh: false, quitting: Vec::new(), on_bar: true }
+    }
+}
+
+impl Tray {
+    /// The tray apps to show (Lucent's own entry left out, just-quit ones hidden), split inline / overflow.
+    fn split<'a>(&mut self, cx: &Cx<'a>) -> (Vec<&'a Value>, Vec<&'a Value>) {
+        self.on_bar = cx.settings.tray_on_bar;
+        self.quitting.retain(|(_, at)| at.elapsed().as_secs() < 5);
+        let quitting = &self.quitting;
+        let icons: Vec<&Value> = cx
+            .data
+            .get("tray")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| !flag(i, "isSelf") && !quitting.iter().any(|(q, _)| q == text(i, "id")))
+            .collect();
+        // A side column is one tile wide: one inline icon and the chevron fit, the rest overflow.
+        let cap = if cx.settings.side() { 1 } else { MAX_INLINE };
+        let hidden: Vec<bool> = icons.iter().map(|i| flag(i, "isHiddenOverflow")).collect();
+        let (inline, overflow) = partition(&hidden, self.on_bar, cap);
+        (inline.iter().map(|&i| icons[i]).collect(), overflow.iter().map(|&i| icons[i]).collect())
+    }
+
+    /// The chevron shows while anything lives behind it (overflow icons, USB drives), or while nothing is inline
+    /// yet (no data, no promoted apps) so the widget keeps its place and its card.
+    fn chevron(&self, cx: &Cx, inline: &[&Value], overflow: &[&Value]) -> bool {
+        !self.on_bar || inline.is_empty() || !overflow.is_empty() || !drives(cx).is_empty()
+    }
 }
 
 fn drives(cx: &Cx) -> Vec<Value> {
@@ -99,17 +159,88 @@ fn eject_status(ui: &mut Ui, r: [f32; 4], y: f32) -> f32 {
 }
 
 impl DockWidget for Tray {
-    fn width(&mut self, _cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
-        chevron_width(size)
+    fn width(&mut self, cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
+        let (inline, overflow) = self.split(cx);
+        if inline.is_empty() {
+            return chevron_width(size);
+        }
+        let cells = inline.len() + usize::from(self.chevron(cx, &inline, &overflow));
+        cells as f32 * cell(size) + 8.0
     }
 
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
-        if ui.card(r, true) {
-            ui.toggle_flyout = true;
+        let cx = ui.cx;
+        let (inline, overflow) = self.split(cx);
+        let chevron = self.chevron(cx, &inline, &overflow);
+        ui.card(r, false);
+        let (muted, hover_c) = (ui.t().muted, ui.t().card_hover);
+        let cell = cell(cx.size);
+        let mut tip: Option<([f32; 4], String)> = None;
+        for (i, icon) in inline.iter().enumerate() {
+            let b = [ui.at(r, 4.0 + i as f32 * cell, cell), r[1], cell, r[3]];
+            let id = text(icon, "id").to_string();
+            let hovered = ui.hovered(b);
+            if hovered || self.menu.as_deref() == Some(&id) {
+                ui.quad(Quad::new(b[0] + 2.0, b[1] + 3.0, b[2] - 4.0, b[3] - 6.0, hover_c).radius(8.0));
+            }
+            let d = cell * 0.64;
+            let inner = [b[0] + (cell - d) / 2.0, b[1] + (b[3] - d) / 2.0, d, d];
+            match icon.get("iconPng").and_then(Value::as_str) {
+                Some(png) => ui.app_icon(png, inner),
+                None => ui.glyph(glyph::LAYERS, d * 0.85, b[0] + cell / 2.0, b[1] + b[3] / 2.0, muted),
+            }
+            if hovered {
+                tip = Some((b, text(icon, "name").to_string()));
+            }
+            ui.a11y_name(text(icon, "name"));
+            if ui.clicked(b) {
+                self.menu = None;
+                ui.act(Act::Tray(id, Action::Open));
+                if ui.open {
+                    ui.toggle_flyout = true;
+                }
+            } else if ui.clicked_with(b, Button::Right) {
+                // The app's menu, in the flyout card (the grid there holds only the overflow icons).
+                self.menu = Some(id);
+                self.menu_fresh = true;
+                if !ui.open {
+                    ui.toggle_flyout = true;
+                }
+            }
         }
-        // ^ docked at the bottom (the card opens above).
-        let muted = ui.t().muted;
-        ui.glyph(glyph::UP, 13.0, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 - 1.0, muted);
+        if chevron {
+            let b = if inline.is_empty() {
+                r
+            } else {
+                [ui.at(r, 4.0 + inline.len() as f32 * cell, cell), r[1], cell, r[3]]
+            };
+            if ui.hovered(b) && !inline.is_empty() {
+                ui.quad(Quad::new(b[0] + 2.0, b[1] + 3.0, b[2] - 4.0, b[3] - 6.0, hover_c).radius(8.0));
+            }
+            // The chevron points where the card opens: up from a bottom bar, down from a top one, out of a column.
+            let g = match cx.settings.position.as_str() {
+                "top" => glyph::DOWN,
+                "left" => glyph::CHEVRON_RIGHT,
+                "right" => glyph::CHEVRON_LEFT,
+                _ => glyph::UP,
+            };
+            ui.glyph(g, 13.0, b[0] + b[2] / 2.0, b[1] + b[3] / 2.0 - 1.0, muted);
+            ui.a11y_name(cx.t("tray.showHidden"));
+            if ui.clicked(b) {
+                ui.toggle_flyout = true;
+            }
+        }
+        // Hover name over the icon, like the flyout grid's. A side column's fold would stretch a label drawn
+        // outside the tile, so there the name waits in the card's menu.
+        if let Some((b, name)) = tip.filter(|(_, n)| !n.is_empty() && !cx.settings.side()) {
+            let small = cx.size.small;
+            let w = (ui.measure(&name, small, 500) + 16.0).min(240.0);
+            let x = (b[0] + b[2] / 2.0 - w / 2.0).max(4.0);
+            let y = if cx.settings.position == "top" { r[1] + r[3] + 8.0 } else { r[1] - small - 17.0 };
+            let menu = cx.theme.menu;
+            ui.quad(Quad::new(x, y, w, small + 9.0, [menu[0], menu[1], menu[2], 0.97]).radius(6.0).border(1.0, cx.theme.border));
+            ui.label(&name, small, 500, x + 8.0, w - 16.0, y + (small + 9.0) / 2.0, Align::Center, cx.theme.text);
+        }
     }
 
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
@@ -117,20 +248,21 @@ impl DockWidget for Tray {
     }
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
-        self.menu = None;
+        // A menu asked for from an inline icon survives the opening it caused; a stale one does not.
+        if !std::mem::take(&mut self.menu_fresh) {
+            self.menu = None;
+        }
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
         let (text_c, muted_c, hover_c) = (cx.theme.text, cx.theme.muted, cx.theme.card_hover);
         let tray = cx.data.get("tray");
-        // shortcut: Lucent's own entry is left out (its Open / Quit belong to the Settings window, Step 3b).
-        self.quitting.retain(|(_, at)| at.elapsed().as_secs() < 5);
-        let quitting = &self.quitting;
-        let icons: Vec<&Value> =
-            tray.as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf") && !quitting.iter().any(|(q, _)| q == text(i, "id"))).collect();
+        let (inline, overflow) = self.split(cx);
+        // On the bar the promoted icons are already showing: the grid holds the overflow. Off, it holds them all.
+        let icons: Vec<&Value> = if self.on_bar { overflow } else { inline.into_iter().chain(overflow).collect() };
         let mut y = r[1];
-        if icons.is_empty() {
+        if icons.is_empty() && self.menu.is_none() && drives(cx).is_empty() {
             ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], y + 10.0, Align::Center, muted_c);
             y += 24.0;
         }
@@ -166,9 +298,11 @@ impl DockWidget for Tray {
         if !icons.is_empty() {
             y += icons.len().div_ceil(COLUMNS) as f32 * (CELL + GAP) - GAP;
         }
-        // The app's own menu (Open · Settings · Quit), under the grid.
+        // The app's own menu (Open · Settings · Quit), under the grid. Its icon may be inline on the bar
+        // (right-clicked there) rather than in the grid.
         if let Some(id) = self.menu.clone() {
-            if let Some(icon) = icons.iter().find(|i| text(i, "id") == id) {
+            let (inline, _) = self.split(cx);
+            if let Some(icon) = icons.iter().chain(inline.iter()).find(|i| text(i, "id") == id) {
                 y += 10.0;
                 ui.hairline(r[0], y, r[2]);
                 y += 6.0;
@@ -217,7 +351,8 @@ impl DockWidget for Tray {
     }
 
     fn needs(&self, open: bool) -> Vec<Need> {
-        if open { vec![Need::Tray, Need::Usb] } else { Vec::new() }
+        // Inline icons (and the chevron's USB drives) are read while the card is closed too.
+        if open || self.on_bar { vec![Need::Tray, Need::Usb] } else { Vec::new() }
     }
 }
 
@@ -272,5 +407,24 @@ impl DockWidget for Usb {
 
     fn needs(&self, _open: bool) -> Vec<Need> {
         vec![Need::Usb]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partition;
+
+    #[test]
+    fn promoted_icons_sit_inline_and_the_rest_overflow() {
+        // promoted, hidden, promoted, hidden
+        let hidden = [false, true, false, true];
+        assert_eq!(partition(&hidden, true, 8), (vec![0, 2], vec![1, 3]));
+        // Off: the chevron holds everything, as before.
+        assert_eq!(partition(&hidden, false, 8), (vec![], vec![0, 1, 2, 3]));
+        // The cap sends extra promoted icons to the grid instead of stretching the bar.
+        assert_eq!(partition(&[false; 10], true, 8), ((0..8).collect::<Vec<_>>(), vec![8, 9]));
+        // A side column keeps one inline.
+        assert_eq!(partition(&hidden, true, 1), (vec![0], vec![1, 2, 3]));
+        assert_eq!(partition(&[], true, 8), (vec![], vec![]));
     }
 }

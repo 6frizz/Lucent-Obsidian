@@ -152,6 +152,12 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("battery.settings", "Power settings", "Paramètres d'énergie"),
     ("picker.categoryOff", "The widgets of this category are turned off in Settings › Modules.", "Les widgets de cette catégorie sont désactivés dans Paramètres › Modules."),
     ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
+    ("settings.trayOnBar", "Tray icons on the bar", "Icônes de la zone de notification sur la barre"),
+    (
+        "settings.trayOnBarHint",
+        "Apps Windows keeps on its taskbar show on the bar; the rest stay behind the ^ chevron. Off: everything behind the chevron.",
+        "Les applications que Windows garde sur sa barre des tâches s'affichent sur la barre ; les autres restent derrière le chevron ^. Désactivé : tout derrière le chevron.",
+    ),
 ];
 
 /// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).
