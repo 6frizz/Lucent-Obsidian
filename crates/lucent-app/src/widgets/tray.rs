@@ -57,6 +57,13 @@ fn partition(hidden: &[bool], on_bar: bool, cap: usize) -> (Vec<usize>, Vec<usiz
     (inline, overflow)
 }
 
+/// The hover name's top in the flyout grid: above the icon, unless that would leave the card's content (the top
+/// row, whose name used to be cut off by the card's clip) — then below it, over whatever follows.
+fn tip_y(icon_top: f32, icon_h: f32, small: f32, content_top: f32) -> f32 {
+    let above = icon_top - small - 12.0;
+    if above >= content_top { above } else { icon_top + icon_h + 3.0 }
+}
+
 struct Tray {
     /// The icon whose menu is open (its id).
     menu: Option<String>,
@@ -337,15 +344,18 @@ impl DockWidget for Tray {
             y += drive_rows(ui, r, y, &usb);
             y += eject_status(ui, r, y);
         }
-        // Hover name, over the grid (drawn last).
+        // Hover name, over the grid (drawn last). The top row's name goes below its icon: above it is outside
+        // the card, where the clip cut the name off. A name flipped below the last thing in the card (a single
+        // row, no menu or drives under it) stretches the card to hold it instead of clipping at the bottom.
         if let Some((b, name)) = tip.filter(|(_, n)| !n.is_empty()) {
             let small = cx.size.small;
             let w = (ui.measure(&name, small, 500) + 16.0).min(r[2]);
             let x = (b[0] + b[2] / 2.0 - w / 2.0).clamp(r[0], r[0] + r[2] - w);
-            let ty = b[1] - small - 12.0;
+            let ty = tip_y(b[1], b[3], small, r[1]);
             let menu = cx.theme.menu;
             ui.quad(Quad::new(x, ty, w, small + 9.0, [menu[0], menu[1], menu[2], 0.97]).radius(6.0).border(1.0, cx.theme.border));
             ui.label(&name, small, 500, x + 8.0, w - 16.0, ty + (small + 9.0) / 2.0, Align::Center, text_c);
+            y = y.max(ty + small + 9.0);
         }
         y - r[1]
     }
@@ -412,7 +422,7 @@ impl DockWidget for Usb {
 
 #[cfg(test)]
 mod tests {
-    use super::partition;
+    use super::{partition, tip_y};
 
     #[test]
     fn promoted_icons_sit_inline_and_the_rest_overflow() {
@@ -426,5 +436,18 @@ mod tests {
         // A side column keeps one inline.
         assert_eq!(partition(&hidden, true, 1), (vec![0], vec![1, 2, 3]));
         assert_eq!(partition(&[], true, 8), (vec![], vec![]));
+    }
+
+    #[test]
+    fn hover_name_stays_inside_the_card() {
+        // Content top 100, 28 px cells on a 38 px pitch, small font 11 (name 20 tall).
+        // Top row: above would start at 77, outside the card — the name goes below the icon.
+        assert_eq!(tip_y(100.0, 28.0, 11.0, 100.0), 131.0);
+        // Second row has room: above, as before.
+        assert_eq!(tip_y(138.0, 28.0, 11.0, 100.0), 115.0);
+        // A bigger small font eats the room a row lower down too.
+        assert_eq!(tip_y(138.0, 28.0, 30.0, 100.0), 169.0);
+        // Exactly fitting above the content top stays above.
+        assert_eq!(tip_y(123.0, 28.0, 11.0, 100.0), 100.0);
     }
 }
