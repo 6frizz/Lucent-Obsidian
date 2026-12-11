@@ -75,8 +75,9 @@ pub enum Act {
     /// Windows' battery saver on / off.
     BatterySaver(bool),
     Search(String),
-    /// Windows' own search (Win+S), from the search tile when `windowsSearch` is on.
-    WindowsSearch,
+    /// Windows' own search (Win+S), from the search tile when `windowsSearch` is on. The value is how
+    /// far (CSS px) its window must lift off the screen's bottom to clear a bottom capsule (0 = no lift).
+    WindowsSearch(f32),
     /// Search answers: copy a value, change a dock setting, fetch the day's currency rates (answered as `rates`).
     CopyText(String),
     Tweak(super::answer::Tweak),
@@ -772,7 +773,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
         }
         // SendInput is fast and `run` is already off the UI thread (like Volume above).
-        Act::WindowsSearch => win_key::open_native_search(),
+        Act::WindowsSearch(lift) => win_key::open_native_search(lift),
         Act::LoadTodos(list) => todos(host, &list, Ok(())),
         Act::TodoAdd(list, text) => {
             let text = text.trim().to_string();

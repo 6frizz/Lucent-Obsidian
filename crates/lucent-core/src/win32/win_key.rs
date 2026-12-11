@@ -561,8 +561,181 @@ fn search_chord() -> [(u16, u16, bool, bool); 4] {
 
 /// Toggle Windows' own search: an injected Win+S (the hook lets injected keys through, so it neither swallows
 /// the chord nor turns it into a Lucent Start toggle). Win+S again closes it, as the real shortcut does.
-pub fn open_native_search() {
+///
+/// `lift_css`: how far (CSS px) the search window's visible bottom must sit above the monitor's bottom —
+/// a bottom capsule's height + its edge offset + a gap, computed by the search tile (0 for top / side
+/// bars). SearchHost anchors its typing box to where the hidden Windows taskbar would be, i.e. the very
+/// bottom of the screen, on top of the capsule; a watcher thread lifts the window clear of it, like a
+/// flyout over the bar, and keeps it there while it is open (typing / resizing can snap it back).
+pub fn open_native_search(lift_css: f32) {
+    // Every click supersedes the previous watcher, including the click that closes search.
+    let generation = SEARCH_LIFT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let already_open = search_window().is_some();
     send(&search_chord());
+    if already_open || lift_css <= 0.0 {
+        return; // toggle-close (or nothing to clear): no watcher
+    }
+    let _ = std::thread::Builder::new().name("lucent-search-lift".into()).spawn(move || lift_search_window(generation, lift_css));
+}
+
+/// The current search-lift watcher generation; a newer click makes older watchers stand down.
+static SEARCH_LIFT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The processes that draw Windows' search box itself (not Start): Windows 11 `SearchHost`, Windows 10
+/// `SearchApp`. `exe`: a path or a file name.
+fn is_search_host(exe: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_ascii_lowercase();
+    matches!(name.as_str(), "searchhost.exe" | "searchapp.exe")
+}
+
+/// How far up (physical px) a search window must move so its visible bottom sits `lift_px` above the
+/// monitor's bottom; 0 once it is there (2 px of tolerance, so an already-lifted window is left alone).
+fn lift_shift(visible_bottom: i32, monitor_bottom: i32, lift_px: i32) -> i32 {
+    let excess = visible_bottom - (monitor_bottom - lift_px);
+    if excess > 2 { excess } else { 0 }
+}
+
+/// Windows' search window, when it is actually on screen: visible, uncloaked, panel-sized, owned by a
+/// search host process. The foreground one wins, else the largest.
+fn search_window() -> Option<HWND> {
+    use std::collections::HashMap;
+    use windows::Win32::Foundation::RECT;
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+
+    struct Found {
+        candidates: Vec<(HWND, i64)>,
+        search_pid: HashMap<u32, bool>,
+    }
+    unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(lparam.0 as *mut Found) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, size_of::<u32>() as u32);
+            if cloaked != 0 {
+                return BOOL(1);
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return BOOL(1);
+            }
+            let (w, h) = ((r.right - r.left) as i64, (r.bottom - r.top) as i64);
+            if w < 280 || h < 160 {
+                return BOOL(1); // a helper / thumbnail window, not the search panel
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let is_search = *found
+                .search_pid
+                .entry(pid)
+                .or_insert_with(|| super::apps_enum::process_image_path(pid).is_some_and(|p| is_search_host(&p)));
+            if is_search {
+                found.candidates.push((hwnd, w * h));
+            }
+        }
+        BOOL(1)
+    }
+    let mut found = Found { candidates: Vec::new(), search_pid: HashMap::new() };
+    unsafe {
+        let _ = EnumWindows(Some(proc), LPARAM(&mut found as *mut _ as isize));
+        let fg = GetForegroundWindow();
+        if let Some((hwnd, _)) = found.candidates.iter().find(|(h, _)| *h == fg) {
+            return Some(*hwnd);
+        }
+    }
+    found.candidates.into_iter().max_by_key(|(_, area)| *area).map(|(hwnd, _)| hwnd)
+}
+
+/// One lift correction: if the search window's visible bottom is below where the capsule needs it,
+/// shift the window up by the excess (size, z-order and focus untouched).
+fn correct_search_window(hwnd: HWND, lift_css: f32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    unsafe {
+        let mut window = RECT::default();
+        if GetWindowRect(hwnd, &mut window).is_err() {
+            return;
+        }
+        // The visible frame (no invisible resize borders); SetWindowPos moves the window rect, so the
+        // shift is applied to that rect's top by the frame's excess.
+        let mut frame = window;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as _, size_of::<RECT>() as u32);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        // A reserved band at the monitor's bottom (a taskbar that still reserves space) lifts the
+        // capsule by that much too, so the search window clears it by the same amount.
+        let band = (info.rcMonitor.bottom - info.rcWork.bottom).max(0);
+        let lift_px = (lift_css * super::os::dpi_for_window(hwnd).max(96) as f32 / 96.0).round() as i32 + band;
+        let shift = lift_shift(frame.bottom, info.rcMonitor.bottom, lift_px);
+        if shift > 0 {
+            let _ = SetWindowPos(hwnd, None, window.left, window.top - shift, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// The watcher: wait for the search window to appear, then keep it lifted until it closes, a newer
+/// click supersedes this watcher, or five minutes pass (a search left open that long is the user's).
+///
+/// Every poll also re-hides the Windows taskbar (`taskbar::enforce_hidden`, a no-op unless the mode is
+/// completely_hidden): opening Search re-shows `Shell_TrayWnd` like opening Start does, and the dock's
+/// 500 ms enforce tick (on the UI thread) is slow enough that the taskbar shows through the glass
+/// meanwhile — or the shell keeps re-showing it while Search is open. The tail after close covers the
+/// shell putting it back as Search goes away; it runs even when superseded (the closing click bumps
+/// the generation), since duplicate hides are harmless.
+fn lift_search_window(generation: u64, lift_css: f32) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, IsWindowVisible};
+    let current = || SEARCH_LIFT_GEN.load(Ordering::SeqCst) == generation;
+    let start = Instant::now();
+    let found = loop {
+        super::taskbar::enforce_hidden();
+        if !current() {
+            break None;
+        }
+        if let Some(hwnd) = search_window() {
+            break Some(hwnd);
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            break None; // search never came up (or came up somewhere we cannot see): nothing to lift
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(hwnd) = found {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while current() && Instant::now() < deadline {
+            let mut owner = 0u32;
+            let alive = unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut owner));
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, size_of::<u32>() as u32);
+                IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && cloaked == 0 && owner == pid
+            };
+            if !alive {
+                break; // closed (or the handle was recycled): done
+            }
+            super::taskbar::enforce_hidden();
+            correct_search_window(hwnd, lift_css);
+            std::thread::sleep(Duration::from_millis(130));
+        }
+    }
+    // ~2 s of re-hiding after Search closes (or never opened): the shell may restore the tray then.
+    let tail = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < tail {
+        super::taskbar::enforce_hidden();
+        std::thread::sleep(Duration::from_millis(130));
+    }
 }
 
 fn foreground_accepts_input() -> bool {
@@ -788,6 +961,24 @@ mod tests {
     fn the_search_chord_is_win_s() {
         // Win down (extended), S down, S up, Win up (extended): a chord, never a lone Win tap.
         assert_eq!(search_chord(), [(VK_LWIN as u16, 0, false, true), (S as u16, 0, false, false), (S as u16, 0, true, false), (VK_LWIN as u16, 0, true, true)]);
+    }
+
+    #[test]
+    fn the_search_lift_clears_the_capsule_and_then_leaves_it_alone() {
+        // Anchored to the monitor's bottom (1080), capsule needs 68 px: shift the whole excess.
+        assert_eq!(lift_shift(1080, 1080, 68), 68);
+        // Already lifted to exactly the target, or within tolerance: no fighting SearchHost.
+        assert_eq!(lift_shift(1012, 1080, 68), 0);
+        assert_eq!(lift_shift(1014, 1080, 68), 0);
+        assert_eq!(lift_shift(1015, 1080, 68), 3);
+        // Snapped back partway while typing: only the new excess is corrected.
+        assert_eq!(lift_shift(1050, 1080, 68), 38);
+        // A second monitor below the first (negative / offset coordinates) works the same.
+        assert_eq!(lift_shift(0, 0, 68), 68);
+        // Only the search hosts are lifted, never Start.
+        assert!(is_search_host(r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"));
+        assert!(is_search_host("SearchApp.exe"));
+        assert!(!is_search_host("StartMenuExperienceHost.exe") && !is_search_host(r"C:\Windows\explorer.exe") && !is_search_host(""));
     }
 
     #[test]

@@ -308,7 +308,16 @@ impl DockWidget for Search {
                 if ui.open {
                     ui.toggle_flyout = true;
                 }
-                ui.act(Act::WindowsSearch);
+                // Windows Search anchors its typing box to the hidden taskbar at the screen's bottom,
+                // on top of a bottom capsule: lift it clear of the capsule (its top is the bar height
+                // plus the capsule's resting distance from the work area's bottom, plus a flyout gap).
+                // Top / side bars never overlap it, so no lift there.
+                let lift = if cx.settings.position == "bottom" {
+                    cx.size.height + (cx.settings.edge_offset() + cx.settings.adaptive_lift()) as f32 + 10.0
+                } else {
+                    0.0
+                };
+                ui.act(Act::WindowsSearch(lift));
             } else {
                 ui.toggle_flyout = true;
             }
